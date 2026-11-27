@@ -2,7 +2,10 @@ import type { CommitPromptLocale, Locale } from "../i18n/runtime";
 
 export type ModelType = "openai" | "anthropic";
 
+export type VisionSettings = { mode: "cursor" } | { mode: "model"; model_id: string };
+
 export interface Model {
+  supports_images: boolean;
   model_hash: string;
   sort_order: number;
   display_name: string;
@@ -31,6 +34,7 @@ export interface Model {
 }
 
 export interface ModelInput {
+  supports_images?: boolean;
   sort_order: number;
   display_name: string;
   group_name: string | null;
@@ -568,4 +572,6 @@ export const api = {
   setCommitSettings: (settings: CommitSettings) => request<CommitSettingsView>("/settings/commit", { method: "PUT", body: JSON.stringify(settings) }),
   pricingSettings: () => request<TokenPricingSettings>("/settings/pricing"),
   setPricingSettings: (settings: TokenPricingSettings) => request<TokenPricingSettings>("/settings/pricing", { method: "PUT", body: JSON.stringify(settings) }),
+  visionSettings: () => request<VisionSettings>("/settings/vision"),
+  setVisionSettings: (settings: VisionSettings) => request<VisionSettings>("/settings/vision", { method: "PUT", body: JSON.stringify(settings) }),
 };

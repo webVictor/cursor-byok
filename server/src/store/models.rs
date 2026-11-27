@@ -16,7 +16,7 @@ const MODEL_COLUMNS: &str = r#"
     openai_extra_params_json, custom_headers_enabled, custom_headers_json,
     anthropic_extra_params_enabled, anthropic_extra_params_json, context_window_tokens,
     max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort,
-    thinking_budget_tokens, created_at_ms, updated_at_ms
+    thinking_budget_tokens, supports_images, created_at_ms, updated_at_ms
 "#;
 
 impl Store {
@@ -128,7 +128,7 @@ impl Store {
                 custom_headers_enabled = ?, custom_headers_json = ?,
                 anthropic_extra_params_enabled = ?, anthropic_extra_params_json = ?,
                 context_window_tokens = ?, max_completion_tokens = ?, anthropic_max_tokens = ?,
-                anthropic_thinking_effort = ?, thinking_budget_tokens = ?, updated_at_ms = ?
+                anthropic_thinking_effort = ?, thinking_budget_tokens = ?, supports_images = ?, updated_at_ms = ?
             WHERE model_hash = ?"#,
         )
         .bind(&next_hash)
@@ -154,6 +154,7 @@ impl Store {
         .bind(input.anthropic_max_tokens.map(to_i64).transpose()?)
         .bind(&input.anthropic_thinking_effort)
         .bind(input.thinking_budget_tokens.map(to_i64).transpose()?)
+        .bind(input.supports_images)
         .bind(now)
         .bind(current_hash)
         .execute(&mut *transaction)
@@ -250,8 +251,8 @@ async fn insert_model_with_conflict(
             openai_extra_params_json, custom_headers_enabled, custom_headers_json,
             anthropic_extra_params_enabled, anthropic_extra_params_json, context_window_tokens,
             max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort,
-            thinking_budget_tokens, created_at_ms, updated_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+            thinking_budget_tokens, supports_images, created_at_ms, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
     );
     if ignore_existing {
         statement.push_str(" ON CONFLICT(model_hash) DO NOTHING");
@@ -280,6 +281,7 @@ async fn insert_model_with_conflict(
         .bind(input.anthropic_max_tokens.map(to_i64).transpose()?)
         .bind(&input.anthropic_thinking_effort)
         .bind(input.thinking_budget_tokens.map(to_i64).transpose()?)
+        .bind(input.supports_images)
         .bind(now)
         .bind(now)
         .execute(&mut *transaction)
@@ -289,6 +291,7 @@ async fn insert_model_with_conflict(
 
 fn model_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ModelConfig> {
     Ok(ModelConfig {
+        supports_images: row.try_get("supports_images")?,
         model_hash: row.try_get("model_hash")?,
         sort_order: row.try_get("sort_order")?,
         display_name: row.try_get("display_name")?,
@@ -343,6 +346,7 @@ mod tests {
 
     fn model_input(group_name: Option<&str>) -> ModelConfigInput {
         ModelConfigInput {
+            supports_images: true,
             sort_order: 0,
             display_name: "Test Model".into(),
             group_name: group_name.map(String::from),

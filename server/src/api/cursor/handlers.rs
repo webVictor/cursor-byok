@@ -315,7 +315,23 @@ async fn bidi_handler(
             return Err(error);
         }
     };
-    match bidi::append(&registry, decoded, parent).await {
+    let reader = match decoded.message.message.as_ref() {
+        Some(agent::agent_client_message::Message::RunRequest(run)) => {
+            let max_mode = run
+                .requested_model
+                .as_ref()
+                .map(|model| model.max_mode)
+                .or_else(|| run.model_details.as_ref().and_then(|model| model.max_mode))
+                .unwrap_or(false);
+            crate::cursor::services::describe_image::CursorImageReader::from_session(
+                proxy.clone(),
+                &parts.headers,
+                max_mode,
+            )
+        }
+        _ => None,
+    };
+    match bidi::append(&registry, decoded, parent, reader).await {
         Ok(_) => trace.request(
             "bidi_request",
             body,

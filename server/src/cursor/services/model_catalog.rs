@@ -762,6 +762,7 @@ mod tests {
 
     fn model() -> ModelConfig {
         ModelConfig {
+            supports_images: true,
             model_hash: "local-model-hash".into(),
             sort_order: 0,
             display_name: "Local Model".into(),

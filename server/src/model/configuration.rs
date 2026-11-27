@@ -84,6 +84,8 @@ impl FromStr for ModelType {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ModelConfigInput {
+    #[serde(default = "default_image_support")]
+    pub supports_images: bool,
     #[serde(default)]
     pub sort_order: i64,
     pub display_name: String,
@@ -124,6 +126,7 @@ pub struct ModelConfigInput {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ModelConfig {
+    pub supports_images: bool,
     pub model_hash: String,
     pub sort_order: i64,
     pub display_name: String,
@@ -238,6 +241,7 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
     validate_headers(&input.custom_headers)?;
 
     let normalized = ModelConfigInput {
+        supports_images: input.supports_images,
         sort_order: input.sort_order.max(0),
         display_name,
         group_name,
@@ -424,6 +428,10 @@ fn validate_headers(value: &serde_json::Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn default_image_support() -> bool {
+    true
 }
 
 fn empty_object() -> serde_json::Value {

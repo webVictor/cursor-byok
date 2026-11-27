@@ -128,6 +128,20 @@ impl CommitSettingsView {
     }
 }
 
+pub async fn get_vision(
+    State(service): State<ControlService>,
+) -> Result<Json<crate::store::VisionSettings>> {
+    Ok(Json(service.vision_settings().await?))
+}
+
+pub async fn update_vision(
+    State(service): State<ControlService>,
+    Json(settings): Json<crate::store::VisionSettings>,
+) -> Result<Json<crate::store::VisionSettings>> {
+    service.set_vision_settings(&settings).await?;
+    Ok(Json(settings))
+}
+
 pub async fn get_commit(
     State(service): State<ControlService>,
     headers: HeaderMap,

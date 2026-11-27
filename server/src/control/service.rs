@@ -787,6 +787,24 @@ impl ControlService {
         self.store.set_desktop_settings(settings).await
     }
 
+    pub async fn vision_settings(&self) -> Result<crate::store::VisionSettings> {
+        self.store.vision_settings().await
+    }
+
+    pub async fn set_vision_settings(&self, settings: &crate::store::VisionSettings) -> Result<()> {
+        if let crate::store::VisionSettings::Model { model_id } = settings {
+            if !crate::run::vision::model_image_support(&self.store, Some(&self.plugins), model_id)
+                .await?
+                .0
+            {
+                return Err(Error::Config(format!(
+                    "selected vision model {model_id} does not accept images"
+                )));
+            }
+        }
+        self.store.set_vision_settings(settings).await
+    }
+
     pub async fn commit_settings(&self) -> Result<CommitSettings> {
         self.store.commit_settings().await
     }

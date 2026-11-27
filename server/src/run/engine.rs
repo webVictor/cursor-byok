@@ -23,6 +23,7 @@ use super::{
 pub struct RunEngine {
     store: Store,
     provider: Arc<dyn Provider>,
+    cursor_reader: Option<crate::cursor::services::describe_image::CursorImageReader>,
 }
 
 /// Provider-visible tail appended when the committed history ends with the
@@ -33,7 +34,19 @@ const CONTINUE_INSTRUCTION: &str = "Continue from where you left off.";
 
 impl RunEngine {
     pub fn new(store: Store, provider: Arc<dyn Provider>) -> Self {
-        Self { store, provider }
+        Self {
+            store,
+            provider,
+            cursor_reader: None,
+        }
+    }
+
+    pub(crate) fn with_image_reader(
+        mut self,
+        cursor: Option<crate::cursor::services::describe_image::CursorImageReader>,
+    ) -> Self {
+        self.cursor_reader = cursor;
+        self
     }
 
     #[tracing::instrument(
@@ -234,6 +247,12 @@ impl RunEngine {
             );
             let mut history = history;
             if let Err(error) = hydrate_tool_images(&self.store, &mut history).await {
+                return (RunOutcome::Failed(error.into()), usage);
+            }
+            if let Some(error) = self
+                .prepare_images(&prepared, &mut history, &cancellation)
+                .await
+            {
                 return (RunOutcome::Failed(error.into()), usage);
             }
             // The usage anchor counts persisted messages only; a transient
@@ -964,6 +983,26 @@ impl RunEngine {
             .0;
         }
         Ok((checkpoint, compaction_usage))
+    }
+
+    async fn prepare_images(
+        &self,
+        prepared: &PreparedRun,
+        history: &mut [crate::model::ProjectedMessage],
+        cancellation: &CancellationToken,
+    ) -> Option<crate::Error> {
+        let readers = super::vision::ImageReaders {
+            store: &self.store,
+            provider: &*self.provider,
+            plugins: None,
+            cursor: self.cursor_reader.as_ref(),
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => None,
+            result = readers.prepare(prepared, history, cancellation) => result.err(),
+        };
+        result
     }
 }
 

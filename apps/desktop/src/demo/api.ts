@@ -9,6 +9,7 @@ import type {
   ProxySettings,
   StatisticsStorage,
   TabSettings,
+  VisionSettings,
 } from "../shared/api";
 
 const API_ROOT = "/__byok-api__/api";
@@ -87,6 +88,7 @@ let harnessStatus: CursorHarnessStatus = {
 
 let detailed = true;
 let portSettings = { proxy_port: 0, service_port: 0 };
+let visionSettings: VisionSettings = { mode: "cursor" };
 let externalApiSettings: ExternalApiSettings = { enabled: false, api_key: "" };
 let proxySettings: ProxySettings = {
   mode: "default",
@@ -138,6 +140,10 @@ export function installDemoApi() {
         proxy_url: enabled ? "http://127.0.0.1:54321" : null,
       };
       return json(harnessStatus);
+    }
+    if (path === "/settings/vision") {
+      if (method === "PUT") visionSettings = body as VisionSettings;
+      return json(visionSettings);
     }
     if (path === "/settings/observability" && method === "GET") return json({ detailed });
     if (path === "/settings/observability") {
@@ -197,6 +203,7 @@ function createModel({ hash, order, name, type, url, modelId, endpoint = "/v1/re
   endpoint?: string;
 }): Model {
   return {
+    supports_images: true,
     model_hash: hash,
     sort_order: order,
     display_name: name,

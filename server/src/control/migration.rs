@@ -72,6 +72,7 @@ pub async fn import(
 impl From<&ModelConfig> for ModelConfigInput {
     fn from(model: &ModelConfig) -> Self {
         ModelConfigInput {
+            supports_images: model.supports_images,
             sort_order: model.sort_order,
             display_name: model.display_name.clone(),
             group_name: model.group_name.clone(),
@@ -104,6 +105,7 @@ mod tests {
 
     fn model() -> ModelConfig {
         ModelConfig {
+            supports_images: true,
             model_hash: "hash".into(),
             sort_order: 3,
             display_name: "glm-5.3-官方".into(),

@@ -5,9 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::{
-    cursor::{
-        checkpoint::SubagentCompletions, prompting::PromptCompiler, transport::TransportHandle,
-    },
+    cursor::{prompting::PromptCompiler, transport::TransportHandle},
     model::{ConversationId, RunId},
     provider::Provider,
     run::{CommandResult, RunHandle},
@@ -15,9 +13,7 @@ use crate::{
     store::Store,
 };
 
-use super::{
-    CompiledMessages, MessageDelivery, PendingMessages, TransportCommand, UpstreamRetries,
-};
+use super::{CompiledMessages, MessageDelivery, PendingMessages, TransportCommand};
 
 #[derive(Clone)]
 pub struct ConversationRegistry {
@@ -27,11 +23,9 @@ pub struct ConversationRegistry {
 #[derive(Clone)]
 pub(crate) struct ConversationDependencies {
     pub store: Store,
-    pub plugins: Option<crate::plugin::PluginRegistry>,
     pub provider: Arc<dyn Provider>,
     pub compiler: PromptCompiler,
     pub web_cache: WebCache,
-    pub semantic: crate::cursor::tools::semantic_search::SemanticPackage,
     /// 本地 rules 服务的 md 存储目录;编译请求上下文时合并其中的规则。
     pub local_rules_dir: Option<std::path::PathBuf>,
 }
@@ -40,7 +34,6 @@ struct RegistryInner {
     current: Mutex<HashMap<ConversationId, ActiveRun>>,
     pending: Mutex<HashMap<ConversationId, PendingMessages>>,
     changed: Notify,
-    upstream_retries: UpstreamRetries,
     pub dependencies: ConversationDependencies,
 }
 
@@ -48,7 +41,6 @@ struct RegistryInner {
 struct ActiveRun {
     run_id: RunId,
     handle: RunHandle,
-    subagent_completions: SubagentCompletions,
 }
 
 impl ConversationRegistry {
@@ -57,31 +49,22 @@ impl ConversationRegistry {
         provider: Arc<dyn Provider>,
         compiler: PromptCompiler,
         web_cache: WebCache,
-        semantic: crate::cursor::tools::semantic_search::SemanticPackage,
         local_rules_dir: Option<std::path::PathBuf>,
-        plugins: Option<crate::plugin::PluginRegistry>,
     ) -> Self {
         Self {
             inner: Arc::new(RegistryInner {
                 current: Mutex::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
                 changed: Notify::new(),
-                upstream_retries: UpstreamRetries::default(),
                 dependencies: ConversationDependencies {
                     store,
                     provider,
-                    plugins,
                     compiler,
                     web_cache,
-                    semantic,
                     local_rules_dir,
                 },
             }),
         }
-    }
-
-    pub fn upstream_retries(&self) -> &UpstreamRetries {
-        &self.inner.upstream_retries
     }
 
     pub(crate) fn dependencies(&self) -> &ConversationDependencies {
@@ -101,14 +84,12 @@ impl ConversationRegistry {
         conversation_id: ConversationId,
         run_id: RunId,
         handle: RunHandle,
-        subagent_completions: SubagentCompletions,
     ) {
         let previous = self.inner.current.lock().await.insert(
             conversation_id,
             ActiveRun {
                 run_id: run_id.clone(),
                 handle,
-                subagent_completions,
             },
         );
         if let Some(previous) = previous.filter(|previous| previous.run_id != run_id) {
@@ -149,11 +130,6 @@ impl ConversationRegistry {
             return CommandResult::StaleTarget;
         }
         let pending = compiled.clone();
-        // Recorded before insertion: the Run may build the checkpoint that
-        // commits these messages before this call returns.
-        active
-            .subagent_completions
-            .extend(compiled.finished_subagents);
         let result = match compiled.delivery {
             MessageDelivery::Ignore => CommandResult::Applied,
             MessageDelivery::InsertMessages => {

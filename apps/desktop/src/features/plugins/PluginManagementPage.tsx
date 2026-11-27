@@ -12,8 +12,6 @@ import { TooltipTrigger } from "../../shared/ui/TooltipTrigger";
 import { useMessage } from "../../shared/ui/message";
 import { TruncatedButton } from "../../shared/ui/TruncatedButton";
 import { PluginAddPanel, PluginSettingsPanel } from "./PluginResourcePanels";
-import { MagpieEntry } from "./MagpieEntry";
-import { WorkspaceSearchEntry } from "./WorkspaceSearchEntry";
 import styles from "./PluginManagementPage.module.scss";
 
 export function PluginManagementPage() {
@@ -57,18 +55,9 @@ export function PluginManagementPage() {
     }
   };
 
-  const content = <>
-    <div className={styles.pluginGrid}>
-      <WorkspaceSearchEntry />
-      <MagpieEntry />
-      {pluginRuntime?.state === "ready" && plugins.map((plugin) => (
-        <PluginCard key={plugin.id} plugin={plugin} onOpen={(pluginId, mode) => setSelected({ pluginId, mode })} />
-      ))}
-    </div>
-    {pluginRuntime?.state !== "ready" && (
-      <RuntimeGate status={pluginRuntime} starting={starting} onInitialize={() => void initialize()} />
-    )}
-  </>;
+  const content = pluginRuntime?.state === "ready"
+    ? <PluginCards plugins={plugins} onOpen={(pluginId, mode) => setSelected({ pluginId, mode })} />
+    : <RuntimeGate status={pluginRuntime} starting={starting} onInitialize={() => void initialize()} />;
   const estimatedHeight = plugins.length > 0
     ? Math.max(320, Math.ceil(plugins.length / 3) * 180)
     : 320;
@@ -113,7 +102,7 @@ function RuntimeGate({ status, starting, onInitialize }: { status: PluginRuntime
         ? t("当前系统不支持插件运行时")
         : t("需要先初始化插件运行时");
   const description = failed
-    ? status.error ?? t("请重试初始化")
+    ? t("请重试初始化")
     : unsupported
       ? status.error ?? t("当前操作系统或 CPU 架构暂不受支持")
       : t("初始化将下载并安装插件运行时。");
@@ -124,6 +113,21 @@ function RuntimeGate({ status, starting, onInitialize }: { status: PluginRuntime
     {!unsupported && <Button variant="primary" disabled={checking || initializing} onClick={onInitialize}>
       {checking ? t("检查中…") : initializing ? t("初始化中…") : failed ? t("重新初始化插件") : t("初始化插件")}
     </Button>}
+  </div>;
+}
+
+function PluginCards({ plugins, onOpen }: {
+  plugins: PluginDescriptor[];
+  onOpen: (pluginId: string, mode: "add" | "settings") => void;
+}) {
+  if (plugins.length === 0) {
+    return <div className={styles.empty}>
+      <strong>{t("还没有安装插件")}</strong>
+      <span>{t("安装插件后会显示在这里。")}</span>
+    </div>;
+  }
+  return <div className={styles.pluginGrid}>
+    {plugins.map((plugin) => <PluginCard key={plugin.id} plugin={plugin} onOpen={onOpen} />)}
   </div>;
 }
 
@@ -260,7 +264,7 @@ function PluginCard({ plugin, onOpen }: {
           <span className={styles.pluginAuthor}>{plugin.author}</span>
         )}
       </div>
-      <div className={`${styles.cardFooter} ${styles.cardActions}`}>
+      <div className={styles.cardActions}>
         <TruncatedButton
           size="small"
           variant="primary"
@@ -331,7 +335,7 @@ function RuntimeProgressModal({ open, status, starting, onClose }: { open: boole
           {total ? t("已下载 {downloaded} / {total}", { downloaded: formatBytes(downloaded), total: formatBytes(total) }) : t("已下载 {downloaded}", { downloaded: formatBytes(downloaded) })}
         </span>
       </>}
-      {status?.state === "failed" && <span className={styles.error}>{status.error ?? t("请重试初始化")}</span>}
+      {status?.state === "failed" && <span className={styles.error}>{t("请重试初始化")}</span>}
       {status?.state === "ready" && <span>{t("插件运行时 {version} 已安装，可以开始使用插件。", { version: status.version })}</span>}
     </div>
   </Modal>;

@@ -27,7 +27,6 @@ struct ClientCache {
     default: Option<reqwest::Client>,
     cursor: Option<reqwest::Client>,
     provider: Option<(Duration, reqwest::Client)>,
-    magpie: Option<(Duration, reqwest::Client)>,
 }
 
 impl NetworkClients {
@@ -94,26 +93,6 @@ impl NetworkClients {
         Ok(client)
     }
 
-    pub(crate) async fn model_client(
-        &self,
-        model: &crate::model::ModelConfig,
-        timeout: Duration,
-    ) -> Result<reqwest::Client> {
-        if model.gateway_capabilities.is_none() {
-            return self.provider_client(timeout).await;
-        }
-        let client = {
-            let mut cache = self.cache.write().await;
-            if cache.magpie.as_ref().is_none_or(|(t, _)| *t != timeout) {
-                cache.magpie = Some((timeout, crate::provider::magpie::local_client(timeout)?));
-            }
-            cache.magpie.as_ref().unwrap().1.clone()
-        };
-        // A stopped gateway's port can be reused by an unrelated local service.
-        crate::provider::magpie::verify_gateway(&client, &model.base_url).await?;
-        Ok(client)
-    }
-
     pub async fn invalidate(&self) {
         *self.cache.write().await = ClientCache::default();
     }
@@ -123,10 +102,6 @@ pub async fn client_builder(store: &Store) -> Result<reqwest::ClientBuilder> {
     let settings = store.proxy_settings_secret().await?;
     // Use the platform TLS stack for compatibility with provider gateways that
     // only offer legacy TLS 1.2 cipher suites unsupported by rustls.
-    //
-    // A dead upstream must fail fast: without a connect timeout the Cursor
-    // backend forwards hang on the OS SYN timeout (logs show a status request
-    // taking 117 seconds), and the Cursor UI waits with them.
     let mut builder = reqwest::Client::builder()
         .use_native_tls()
         .connect_timeout(CONNECT_TIMEOUT);
@@ -138,6 +113,15 @@ pub async fn client_builder(store: &Store) -> Result<reqwest::ClientBuilder> {
 
 pub async fn client(store: &Store) -> Result<reqwest::Client> {
     Ok(client_builder(store).await?.build()?)
+}
+
+pub async fn blocking_client_builder(store: &Store) -> Result<reqwest::blocking::ClientBuilder> {
+    let settings = store.proxy_settings_secret().await?;
+    let mut builder = reqwest::blocking::Client::builder().use_native_tls();
+    if settings.mode.is_custom() {
+        builder = builder.proxy(custom_proxy(&settings)?);
+    }
+    Ok(builder)
 }
 
 fn custom_proxy(settings: &ProxySettingsSecret) -> Result<reqwest::Proxy> {

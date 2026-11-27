@@ -1,8 +1,8 @@
 {
   "tools": [
-    "Shell", "SemanticSearch", "Grep", "Delete", "WebSearch", "WebFetch", "GenerateImage",
+    "Shell", "Grep", "Delete", "WebSearch", "WebFetch", "GenerateImage",
     "ReadLints", "EditNotebook", "TodoWrite", "StrReplace", "Write", "Read",
     "Glob", "GetMcpTools", "FetchMcpResource", "SwitchMode",
-    "UpdateCurrentStep", "CallMcpTool"
+    "UpdateCurrentStep", "CallMcpTool", "SembleSearch", "SembleFindRelated"
   ]
 }

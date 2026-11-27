@@ -1,6 +1,4 @@
 //! Parses and persists command execution output.
-use std::borrow::Cow;
-
 use crate::{cursor::protocol::proto::agent::v1 as pb, model::ToolCall, Error, Result};
 
 pub(super) fn output(
@@ -47,26 +45,7 @@ fn shell(value: &pb::ShellResult) -> Result<(String, bool)> {
             ));
         }
         R::Success(success) => return Ok((streams(&success.stdout, &success.stderr), false)),
-        R::Failure(failure) => {
-            // The model only sees this text; without the exit code and abort
-            // reason a failed command whose output was empty is
-            // indistinguishable from a successful silent one, and a command the
-            // user stopped looks like a fresh error worth retrying.
-            let mut header = format!("exit code {}", failure.exit_code);
-            if !failure.signal.is_empty() {
-                header.push_str(&format!(", signal {}", failure.signal));
-            }
-            if failure.aborted {
-                let reason = failure
-                    .abort_reason
-                    .as_ref()
-                    .map(|reason| format!("{reason:?}"))
-                    .unwrap_or_default();
-                header.push_str(&format!(", aborted by user ({reason})"));
-            }
-            let output = streams(&failure.stdout, &failure.stderr);
-            format!("shell failed: {header}\n{output}")
-        }
+        R::Failure(failure) => streams(&failure.stdout, &failure.stderr),
         R::Timeout(timeout) => format!(
             "shell timed out after {}ms in {}",
             timeout.timeout_ms, timeout.working_directory
@@ -364,33 +343,29 @@ fn mcp(value: &pb::McpResult) -> Result<(String, bool)> {
 }
 
 fn mcp_content(success: &pb::McpSuccess) -> Result<String> {
-    let mut content = Vec::<Cow<'_, str>>::new();
-    let mut structured = success.structured_content.as_ref();
+    let mut content = Vec::new();
     for item in &success.content {
         match item.content.as_ref() {
             Some(pb::mcp_tool_result_content_item::Content::Text(text)) => {
                 if !text.text.is_empty() {
-                    content.push(Cow::Borrowed(&text.text));
-                    structured = structured.filter(|value| !mirrors_mcp_content(&text.text, value));
+                    content.push(text.text.clone());
                 }
                 if let Some(location) = &text.output_location {
-                    content.push(Cow::Owned(format!(
+                    content.push(format!(
                         "MCP output file: {} ({} bytes, {} lines)",
                         location.file_path, location.size_bytes, location.line_count
-                    )));
+                    ));
                 }
             }
-            Some(pb::mcp_tool_result_content_item::Content::Image(image)) => {
-                content.push(Cow::Owned(format!(
-                    "MCP image: {} ({} bytes)",
-                    image.mime_type,
-                    image.data.len()
-                )));
-            }
+            Some(pb::mcp_tool_result_content_item::Content::Image(image)) => content.push(format!(
+                "MCP image: {} ({} bytes)",
+                image.mime_type,
+                image.data.len()
+            )),
             None => {}
         }
     }
-    if let Some(structured) = structured {
+    if let Some(structured) = &success.structured_content {
         let value = serde_json::Value::Object(
             structured
                 .fields
@@ -398,37 +373,13 @@ fn mcp_content(success: &pb::McpSuccess) -> Result<String> {
                 .map(|(key, value)| (key.clone(), super::super::prost_json(value)))
                 .collect(),
         );
-        content.push(Cow::Owned(serde_json::to_string_pretty(&value)?));
+        content.push(serde_json::to_string_pretty(&value)?);
     }
     Ok(if content.is_empty() {
         "MCP tool completed without content".into()
     } else {
         content.join("\n\n")
     })
-}
-
-fn mirrors_mcp_content(text: &str, structured: &prost_types::Struct) -> bool {
-    use prost_types::value::Kind;
-
-    // FastMCP wraps string results as `{"result": text}` in structuredContent.
-    if structured.fields.len() == 1
-        && matches!(structured.fields.get("result").and_then(|value| value.kind.as_ref()),
-            Some(Kind::StringValue(result)) if result == text)
-    {
-        return true;
-    }
-    if !text.trim_start().starts_with('{') {
-        return false;
-    }
-    let Ok(serde_json::Value::Object(object)) = serde_json::from_str(text) else {
-        return false;
-    };
-    // Comparing in protobuf form also equates JSON integers with Struct's doubles.
-    let fields = crate::cursor::tools::codec::json_object_to_prost(&object);
-    fields.len() == structured.fields.len()
-        && fields
-            .iter()
-            .all(|(key, value)| structured.fields.get(key) == Some(value))
 }
 
 fn read_mcp(value: &pb::ReadMcpResourceExecResult) -> Result<(String, bool)> {
@@ -499,166 +450,6 @@ fn missing(name: &str) -> Error {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    fn shell_failure(exit_code: i32, stdout: &str, stderr: &str) -> pb::ShellResult {
-        pb::ShellResult {
-            result: Some(pb::shell_result::Result::Failure(pb::ShellFailure {
-                command: "false".into(),
-                exit_code,
-                stdout: stdout.into(),
-                stderr: stderr.into(),
-                ..Default::default()
-            })),
-            ..Default::default()
-        }
-    }
-
-    /// The model only sees this text, so a failure must be distinguishable from
-    /// a silent success and must name the exit code it can act on.
-    #[test]
-    fn a_failed_shell_command_reports_its_exit_code() {
-        let call = ToolCall {
-            index: 0,
-            call_id: "shell".into(),
-            model_call_id: "model".into(),
-            name: "Shell".into(),
-            arguments_text: String::new(),
-            arguments: json!({"command": "false"}),
-            argument_error: None,
-        };
-        let (content, is_error) = output(
-            &pb::exec_client_message::Message::ShellResult(shell_failure(1, "", "")),
-            &call,
-        )
-        .unwrap();
-        assert!(is_error);
-        assert!(content.contains("exit code 1"), "{content}");
-        assert_ne!(content, "shell completed without output");
-    }
-
-    #[test]
-    fn a_user_aborted_shell_command_says_so() {
-        let call = ToolCall {
-            index: 0,
-            call_id: "shell".into(),
-            model_call_id: "model".into(),
-            name: "Shell".into(),
-            arguments_text: String::new(),
-            arguments: json!({"command": "sleep 100"}),
-            argument_error: None,
-        };
-        let mut failure = shell_failure(130, "", "");
-        if let Some(pb::shell_result::Result::Failure(value)) = failure.result.as_mut() {
-            value.aborted = true;
-            value.abort_reason = Some(pb::ShellAbortReason::UserAbort as i32);
-        }
-        let (content, is_error) = output(
-            &pb::exec_client_message::Message::ShellResult(failure),
-            &call,
-        )
-        .unwrap();
-        assert!(is_error);
-        assert!(content.contains("aborted by user"), "{content}");
-    }
-
-    #[test]
-    fn a_successful_silent_shell_command_stays_unchanged() {
-        let call = ToolCall {
-            index: 0,
-            call_id: "shell".into(),
-            model_call_id: "model".into(),
-            name: "Shell".into(),
-            arguments_text: String::new(),
-            arguments: json!({"command": "true"}),
-            argument_error: None,
-        };
-        let result = pb::ShellResult {
-            result: Some(pb::shell_result::Result::Success(pb::ShellSuccess {
-                command: "true".into(),
-                exit_code: 0,
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        let (content, is_error) = output(
-            &pb::exec_client_message::Message::ShellResult(result),
-            &call,
-        )
-        .unwrap();
-        assert!(!is_error);
-        assert_eq!(content, "shell completed without output");
-    }
-
-    fn mcp_text(text: &str) -> pb::McpToolResultContentItem {
-        pb::McpToolResultContentItem {
-            content: Some(pb::mcp_tool_result_content_item::Content::Text(
-                pb::McpTextContent {
-                    text: text.into(),
-                    output_location: None,
-                },
-            )),
-        }
-    }
-
-    fn mcp_structured(value: serde_json::Value) -> prost_types::Struct {
-        prost_types::Struct {
-            fields: crate::cursor::tools::codec::json_object_to_prost(value.as_object().unwrap())
-                .into_iter()
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn mcp_output_includes_wrapped_text_once_alongside_other_content() {
-        let symbols = r#"[{"name_path":"newFunction","relative_path":"src/function.ts"}]"#;
-        let success = pb::McpSuccess {
-            content: vec![mcp_text("Two callers found."), mcp_text(symbols)],
-            structured_content: Some(mcp_structured(json!({"result": symbols}))),
-            is_error: false,
-        };
-        assert_eq!(
-            mcp_content(&success).unwrap(),
-            format!("Two callers found.\n\n{symbols}")
-        );
-    }
-
-    #[test]
-    fn mcp_output_includes_the_same_json_object_once() {
-        let text = r#"{"locations":[{"path":"src/function.ts","line":1}],"complete":true}"#;
-        let success = pb::McpSuccess {
-            content: vec![mcp_text(text)],
-            structured_content: Some(mcp_structured(json!({
-                "complete": true,
-                "locations": [{"line": 1, "path": "src/function.ts"}]
-            }))),
-            is_error: false,
-        };
-        assert_eq!(mcp_content(&success).unwrap(), text);
-    }
-
-    #[test]
-    fn mcp_output_preserves_structured_fields_that_add_information() {
-        let text = r#"{"path":"src/function.ts"}"#;
-        let success = pb::McpSuccess {
-            content: vec![mcp_text(text)],
-            structured_content: Some(mcp_structured(json!({
-                "result": text,
-                "truncated": true
-            }))),
-            is_error: true,
-        };
-        let result = pb::McpResult {
-            result: Some(pb::mcp_result::Result::Success(success)),
-        };
-        let (output, is_error) = mcp(&result).unwrap();
-        let (original, structured) = output.split_once("\n\n").unwrap();
-        assert_eq!(original, text);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(structured).unwrap(),
-            json!({"result": text, "truncated": true})
-        );
-        assert!(is_error);
-    }
 
     fn read_lints(paths: serde_json::Value) -> ToolCall {
         ToolCall {

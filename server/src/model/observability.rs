@@ -17,15 +17,6 @@ mod usage {
         pub reasoning_tokens: Option<u64>,
     }
 
-    impl Usage {
-        /// The prompt size a model call measured. A zero is no measurement: an
-        /// ACP bridge reports it for a queued sibling tool call, which reaches
-        /// BYOK as its own response without any model request behind it.
-        pub fn measured_context_tokens(&self) -> Option<u64> {
-            self.context_input_tokens.filter(|tokens| *tokens > 0)
-        }
-    }
-
     impl AddAssign for Usage {
         fn add_assign(&mut self, rhs: Self) {
             self.input_tokens = sum(self.input_tokens, rhs.input_tokens);
@@ -171,9 +162,6 @@ mod llm_call {
         pub usage: Option<serde_json::Value>,
         pub message_count: i64,
         pub tool_count: i64,
-        pub launched_tool_count: Option<i64>,
-        pub run_kind: Option<String>,
-        pub subagent_kind: Option<String>,
         pub request_bytes: Option<i64>,
         pub response_bytes: i64,
         pub stream_event_count: i64,
@@ -232,59 +220,12 @@ mod cursor_trace {
 }
 pub use cursor_trace::*;
 
-mod model_price {
-    //! Per (provider_url, model_id) pricing for provider_llm calls.
-
-    use serde::Serialize;
-
-    /// Stored rate row; NULL cache rates bill the same as fresh input.
-    #[derive(Clone, Debug, PartialEq, Serialize)]
-    pub struct ModelPrice {
-        pub input_per_million: f64,
-        pub output_per_million: f64,
-        pub cache_read_per_million: Option<f64>,
-        pub cache_write_per_million: Option<f64>,
-        pub currency: String,
-        pub updated_at_ms: i64,
-        /// Provider whose published price was filled in; None when the user set it.
-        pub source: Option<String>,
-    }
-
-    /// Published rates offered for a model the user has not priced, in USD.
-    #[derive(Clone, Debug, PartialEq)]
-    pub struct DefaultPrice {
-        pub input_per_million: f64,
-        pub output_per_million: f64,
-        pub cache_read_per_million: Option<f64>,
-        pub cache_write_per_million: Option<f64>,
-        pub source: String,
-    }
-
-    /// One priced target: a (provider_url, model_id) seen in llm_calls.
-    #[derive(Clone, Debug, PartialEq, Serialize)]
-    pub struct ModelPriceEntry {
-        pub provider_url: String,
-        pub model_id: String,
-        pub channel_name: String,
-        pub last_call_ms: i64,
-        pub price: Option<ModelPrice>,
-    }
-}
-pub use model_price::*;
-
 mod overview {
     //! Read-only usage aggregates rendered by the desktop overview page.
 
     use serde::Serialize;
 
-    /// Estimated spend in one currency, accumulated from model_prices.
-    #[derive(Clone, Debug, Default, PartialEq, Serialize)]
-    pub struct CurrencyCost {
-        pub currency: String,
-        pub amount: f64,
-    }
-
-    #[derive(Clone, Debug, Default, PartialEq, Serialize)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
     pub struct OverviewMetrics {
         pub llm_calls: i64,
         pub successful_calls: i64,
@@ -295,45 +236,40 @@ mod overview {
         pub cache_read_tokens: i64,
         pub cache_write_tokens: i64,
         pub output_tokens: i64,
-        /// Cost per currency — USD and CNY are never summed together.
-        pub costs: Vec<CurrencyCost>,
-        /// Provider calls without a model_prices row, so their cost is unknown.
-        pub unpriced_calls: i64,
-        /// Mean time to first text over calls that produced text.
-        pub avg_ttft_ms: Option<f64>,
-        /// Mean of each finished call's output tokens per second after its first text.
-        pub output_tokens_per_second: Option<f64>,
     }
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
     #[serde(rename_all = "snake_case")]
-    pub enum OverviewGranularity {
+    pub enum TokenUsageGranularity {
         Minute,
         Hour,
         #[default]
         Day,
     }
 
-    /// One time slice of the overview, measured the same way as `OverviewMetrics`.
-    #[derive(Clone, Debug, Default, PartialEq, Serialize)]
-    pub struct OverviewBucket {
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+    pub struct TokenUsageBucket {
         pub bucket_start_ms: i64,
         pub input_tokens: i64,
         pub cache_read_tokens: i64,
         pub cache_write_tokens: i64,
         pub output_tokens: i64,
-        pub calls: i64,
-        pub failed_calls: i64,
-        pub avg_ttft_ms: Option<f64>,
-        pub output_tokens_per_second: Option<f64>,
-        pub costs: Vec<CurrencyCost>,
     }
 
-    #[derive(Clone, Debug, Default, PartialEq, Serialize)]
+    impl TokenUsageBucket {
+        pub fn total_tokens(&self) -> i64 {
+            self.input_tokens
+                .saturating_add(self.cache_read_tokens)
+                .saturating_add(self.cache_write_tokens)
+                .saturating_add(self.output_tokens)
+        }
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
     pub struct Overview {
         pub metrics: OverviewMetrics,
-        pub granularity: OverviewGranularity,
-        pub series: Vec<OverviewBucket>,
+        pub token_usage_granularity: TokenUsageGranularity,
+        pub token_usage_series: Vec<TokenUsageBucket>,
     }
 }
 pub use overview::*;

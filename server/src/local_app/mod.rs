@@ -1,12 +1,11 @@
 //! Exposes the local desktop application integration.
-pub(crate) mod account;
-pub mod browser_host;
+mod account;
 mod ca;
+mod process;
 mod proxy;
 mod settings;
-pub mod workspace_extension;
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -18,8 +17,6 @@ use crate::{
 };
 
 use self::{ca::CaManager, proxy::ProxyRuntime};
-
-pub use workspace_extension::WorkspaceExtensionStatus;
 
 pub(crate) fn proxy_host_allowed(host: &str) -> bool {
     proxy::is_cursor_host(host)
@@ -83,23 +80,18 @@ struct Inner {
     backend_addr: RwLock<Option<SocketAddr>>,
     tab_mode: Arc<RwLock<TabMode>>,
     proxy: Mutex<ProxyRuntime>,
-    workspace_extensions: workspace_extension::WorkspaceExtensions,
 }
 
 impl CursorHarness {
-    pub fn new(store: Store, app_version: String) -> Result<Self> {
+    pub fn new(store: Store) -> Result<Self> {
         Ok(Self {
             inner: Arc::new(Inner {
-                store: store.clone(),
+                store,
                 ca: CaManager::managed()?,
                 ca_initialization: Mutex::new(()),
                 backend_addr: RwLock::new(None),
                 tab_mode: Arc::new(RwLock::new(TabMode::default())),
                 proxy: Mutex::new(ProxyRuntime::default()),
-                workspace_extensions: workspace_extension::WorkspaceExtensions::managed(
-                    store,
-                    app_version,
-                )?,
             }),
         })
     }
@@ -112,25 +104,21 @@ impl CursorHarness {
         self.inner.proxy.lock().await.port()
     }
 
-    /// Restore the local desktop listener before a tray-only launch accepts any work.
-    pub async fn restore_desktop(&self, address: SocketAddr) -> Result<()> {
-        self.set_backend_addr(address);
-        if self.inner.store.cursor_takeover_enabled().await?
-            && matches!(self.inner.ca.state()?, CaState::Ready)
-        {
-            self.enable().await
-        } else {
-            settings::clear_stale_managed_settings(
-                self.inner.store.port_settings().await?.proxy_port,
-            )
-        }
+    pub async fn cleanup_stale_settings(&self) -> Result<()> {
+        settings::clear_stale_managed_settings()
     }
 
     pub async fn status(&self) -> Result<CursorHarnessStatus> {
-        let models = self.inner.store.configured_models().await?;
+        let models = self.inner.store.models().await?;
         let configured_models = models.len();
         let enabled_models = configured_models;
         let ca = self.inner.ca.state()?;
+        if self.inner.store.cursor_takeover_enabled().await?
+            && matches!(ca, CaState::Ready)
+            && self.inner.backend_addr.read().is_some()
+        {
+            self.enable().await?;
+        }
         let proxy = self.inner.proxy.lock().await;
         let proxy_url = proxy.url();
         let settings_applied = proxy_url
@@ -166,20 +154,11 @@ impl CursorHarness {
 
     pub async fn set_enabled(&self, enabled: bool) -> Result<CursorHarnessStatus> {
         if enabled {
-            self.enable().await?;
-            if let Err(error) = account::inject_if_missing().await {
-                self.disable().await?;
-                return Err(error);
-            }
             self.inner.store.set_cursor_takeover_enabled(true).await?;
+            self.enable().await?;
         } else {
             self.inner.store.set_cursor_takeover_enabled(false).await?;
             self.disable().await?;
-            // Best effort: a failure here leaves a stale local login, which is
-            // worse than a failed request but must not block disabling.
-            if let Err(error) = account::remove_injected().await {
-                tracing::warn!(%error, "failed to remove the injected local Cursor account");
-            }
         }
         self.status().await
     }
@@ -188,22 +167,6 @@ impl CursorHarness {
         let saved = self.inner.store.set_tab_settings(settings).await?;
         *self.inner.tab_mode.write() = saved.mode;
         Ok(saved)
-    }
-
-    pub async fn workspace_extension_status(
-        &self,
-    ) -> Result<workspace_extension::WorkspaceExtensionStatus> {
-        self.inner.workspace_extensions.status().await
-    }
-
-    pub async fn install_workspace_extension(
-        &self,
-    ) -> Result<workspace_extension::WorkspaceExtensionStatus> {
-        self.inner.workspace_extensions.install().await
-    }
-
-    pub async fn save_workspace_extension_vsix(&self) -> Result<PathBuf> {
-        self.inner.workspace_extensions.save_vsix().await
     }
 
     async fn enable(&self) -> Result<()> {
@@ -224,11 +187,16 @@ impl CursorHarness {
             .map(settings::settings_match)
             .transpose()?
             .unwrap_or(false);
+        if !settings_applied {
+            // Terminating Cursor only makes the freshly written http.proxy take effect
+            // sooner; it is optional, so a failed probe or kill must not block takeover.
+            if let Err(error) = process::terminate_cursor().await {
+                tracing::warn!(%error, "could not terminate Cursor before applying proxy settings");
+            }
+        }
         if proxy.running() {
-            if !settings_applied {
-                if let Some(url) = proxy.url() {
-                    settings::write_proxy_settings(&url)?;
-                }
+            if let Some(url) = proxy.url() {
+                apply_cursor_configuration(&url).await?;
             }
             return Ok(());
         }
@@ -247,7 +215,7 @@ impl CursorHarness {
             proxy.stop().await;
             return Err(error);
         }
-        if let Err(error) = settings::write_proxy_settings(&url) {
+        if let Err(error) = apply_cursor_configuration(&url).await {
             proxy.stop().await;
             return Err(error);
         }
@@ -255,11 +223,13 @@ impl CursorHarness {
     }
 
     pub async fn disable(&self) -> Result<()> {
-        let mut proxy = self.inner.proxy.lock().await;
-        if let Some(port) = proxy.port() {
-            settings::clear_stale_managed_settings(port)?;
-        }
-        proxy.stop().await;
+        settings::clear_proxy_settings()?;
+        self.inner.proxy.lock().await.stop().await;
         Ok(())
     }
+}
+
+async fn apply_cursor_configuration(proxy_url: &str) -> Result<()> {
+    account::inject_if_missing().await?;
+    settings::write_proxy_settings(proxy_url)
 }

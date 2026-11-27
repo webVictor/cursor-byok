@@ -1,46 +1,25 @@
 //! Exposes the local control API.
-mod browser_devtools;
 mod calls;
 mod harness;
-mod magpie;
 mod migration;
-mod model_prices;
 mod models;
 mod overview;
 mod plugins;
-mod remote;
 mod service;
 mod settings;
 
 use axum::{
     body::{to_bytes, Body},
-    extract::{Request as AxumRequest, State},
-    http::{header, Request, Response, StatusCode},
-    middleware::{self, Next},
+    extract::State,
+    http::{header, header::CONTENT_TYPE, HeaderValue, Method, Request, Response, StatusCode},
     routing::{any, get, post, put},
     Router,
 };
-use tower_http::services::ServeDir;
-use url::Url;
-
-#[derive(Clone, Copy)]
-pub(crate) struct InferenceAddress(pub std::net::SocketAddr);
-
-impl InferenceAddress {
-    fn local_client_url(self) -> String {
-        let mut address = self.0;
-        match address.ip() {
-            std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
-                address.set_ip(std::net::Ipv4Addr::LOCALHOST.into())
-            }
-            std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
-                address.set_ip(std::net::Ipv6Addr::LOCALHOST.into())
-            }
-            _ => {}
-        }
-        format!("http://{address}/byok/v1")
-    }
-}
+use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
+    services::ServeDir,
+};
+use url::{Host, Url};
 
 pub use service::{
     CallDetail, CallSummary, ControlService, DiscoveredModels, LegacyModelImportPreview,
@@ -136,9 +115,6 @@ pub fn api_router(service: ControlService) -> Router {
             "/__byok-api__/api/models",
             get(models::list).post(models::create),
         )
-        .route("/__byok-api__/api/providers/magpie",get(magpie::status).post(magpie::connect).delete(magpie::disconnect))
-        .route("/__byok-api__/api/providers/magpie/selection",put(magpie::select))
-        .route("/__byok-api__/api/settings/vision", get(settings::get_vision).put(settings::update_vision))
         .route("/__byok-api__/api/models/discover", post(models::discover))
         .route(
             "/__byok-api__/api/models/import-v0049",
@@ -155,7 +131,6 @@ pub fn api_router(service: ControlService) -> Router {
             post(models::test).delete(models::cancel),
         )
         .route("/__byok-api__/api/llm-calls", get(calls::list))
-        .route("/__byok-api__/api/browser-devtools", get(browser_devtools::status))
         .route("/__byok-api__/api/llm-calls/{call_id}", get(calls::detail))
         .route("/__byok-api__/api/plugins", get(plugins::list))
         .route(
@@ -239,23 +214,8 @@ pub fn api_router(service: ControlService) -> Router {
             get(settings::get_commit).put(settings::update_commit),
         )
         .route(
-            "/__byok-api__/api/model-prices",
-            get(model_prices::list)
-                .put(model_prices::upsert)
-                .delete(model_prices::clear),
-        )
-        .route(
-            "/__byok-api__/api/remote",
-            get(remote::status).put(remote::set_enabled),
-        )
-        .route(
-            "/__byok-api__/api/remote/relay",
-            axum::routing::put(remote::set_relay),
-        )
-        .route("/__byok-api__/api/remote/pairing", post(remote::pair))
-        .route(
-            "/__byok-api__/api/remote/devices/{id}",
-            axum::routing::delete(remote::remove_device),
+            "/__byok-api__/api/settings/pricing",
+            get(settings::get_pricing_settings).put(settings::update_pricing_settings),
         )
         .route(
             "/__byok-api__/api/harness/cursor/status",
@@ -269,117 +229,50 @@ pub fn api_router(service: ControlService) -> Router {
             "/__byok-api__/api/harness/cursor/enabled",
             put(harness::set_enabled),
         )
-        .route(
-            "/__byok-api__/api/harness/cursor/workspace-extension/status",
-            get(harness::workspace_extension_status),
-        )
-        .route(
-            "/__byok-api__/api/harness/cursor/workspace-extension/install",
-            post(harness::install_workspace_extension),
-        )
-        .route(
-            "/__byok-api__/api/harness/cursor/workspace-extension/vsix",
-            post(harness::save_workspace_extension_vsix),
-        )
-        .layer(middleware::from_fn(same_origin))
-        .merge(browser_devtools::extension_router())
         .with_state(service)
+        .layer(desktop_cors())
 }
 
-/// Rejects management requests that did not come from the app's own page.
-///
-/// The listener is loopback-only, but a browser page can still reach it: DNS
-/// rebinding makes an attacker's origin resolve to 127.0.0.1, and then
-/// `GET /api/models` hands over every configured API key. The app's own page is
-/// served from `http://127.0.0.1:<port>` and sends `Sec-Fetch-Site:
-/// same-origin`; anything else is refused. Non-browser clients (curl, tests)
-/// omit the header and stay allowed, since they are already running as the user.
-async fn same_origin(request: AxumRequest, next: Next) -> Response<Body> {
-    let headers = request.headers();
-    let trusted_host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<axum::http::uri::Authority>().ok())
-        .is_none_or(|host| matches!(host.host(), "127.0.0.1" | "[::1]" | "localhost"));
-    let fetch_site = headers
-        .get("sec-fetch-site")
-        .and_then(|value| value.to_str().ok());
-    let browser_same_origin = fetch_site.is_none() || fetch_site == Some("same-origin");
-    if trusted_host && browser_same_origin {
-        return next.run(request).await;
-    }
-    tracing::warn!(
-        host = ?headers.get(header::HOST),
-        fetch_site,
-        "rejected a cross-origin management request"
-    );
-    let mut response = Response::new(Body::from("cross-origin request rejected"));
-    *response.status_mut() = StatusCode::FORBIDDEN;
-    response
+fn desktop_cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _| local_origin(origin)))
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_headers([
+            CONTENT_TYPE,
+            header::ACCEPT_LANGUAGE,
+            header::HeaderName::from_static("disable-ad-ids"),
+        ])
 }
 
-#[cfg(test)]
-mod tests {
-    use axum::{
-        body::Body,
-        http::{Request, StatusCode},
-        routing::get,
-        Router,
+fn local_origin(origin: &HeaderValue) -> bool {
+    let Ok(origin) = origin.to_str() else {
+        return false;
     };
-    use tower::ServiceExt;
-
-    use super::same_origin;
-
-    fn router() -> Router {
-        Router::new()
-            .route("/x", get(|| async { "ok" }))
-            .layer(axum::middleware::from_fn(same_origin))
+    if origin.eq_ignore_ascii_case("tauri://localhost") {
+        return true;
     }
-
-    async fn status(host: Option<&str>, fetch_site: Option<&str>) -> StatusCode {
-        let mut request = Request::builder().uri("/x");
-        if let Some(host) = host {
-            request = request.header("host", host);
+    let Ok(origin) = Url::parse(origin) else {
+        return false;
+    };
+    if !matches!(origin.scheme(), "http" | "https")
+        || !origin.username().is_empty()
+        || origin.password().is_some()
+        || origin.path() != "/"
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+    {
+        return false;
+    }
+    match origin.host() {
+        Some(Host::Domain(host)) => {
+            host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("tauri.localhost")
         }
-        if let Some(fetch_site) = fetch_site {
-            request = request.header("sec-fetch-site", fetch_site);
+        Some(Host::Ipv4(address)) => {
+            address.is_loopback() || address.is_private() || address.is_link_local()
         }
-        router()
-            .oneshot(request.body(Body::empty()).unwrap())
-            .await
-            .unwrap()
-            .status()
-    }
-
-    #[tokio::test]
-    async fn the_apps_own_page_and_plain_clients_are_allowed() {
-        assert_eq!(
-            status(Some("127.0.0.1:3001"), Some("same-origin")).await,
-            StatusCode::OK
-        );
-        assert_eq!(
-            status(Some("localhost:3001"), Some("same-origin")).await,
-            StatusCode::OK
-        );
-        // curl and the desktop shell's own fetches send no Sec-Fetch-Site.
-        assert_eq!(status(Some("127.0.0.1:3001"), None).await, StatusCode::OK);
-        assert_eq!(status(None, None).await, StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn a_rebound_host_or_foreign_origin_is_rejected() {
-        // DNS rebinding: the browser thinks it is talking to evil.example.
-        assert_eq!(
-            status(Some("evil.example:3001"), Some("same-origin")).await,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            status(Some("127.0.0.1:3001"), Some("cross-site")).await,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            status(Some("127.0.0.1:3001"), Some("same-site")).await,
-            StatusCode::FORBIDDEN
-        );
+        Some(Host::Ipv6(address)) => {
+            address.is_loopback() || address.is_unique_local() || address.is_unicast_link_local()
+        }
+        None => false,
     }
 }

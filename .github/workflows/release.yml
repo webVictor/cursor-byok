@@ -19,7 +19,6 @@ jobs:
     outputs:
       should_publish: ${{ steps.release.outputs.should_publish }}
       version: ${{ steps.version.outputs.version }}
-      notes: ${{ steps.notes.outputs.notes }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,12 +56,6 @@ jobs:
             exit 1
           fi
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
-
-      - name: Read the release notes
-        id: notes
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: node .github/scripts/release-notes.mjs "${VERSION}"
 
       - name: Check whether this version is already published
         id: release
@@ -145,7 +138,7 @@ jobs:
           projectPath: apps/desktop
           tagName: v__VERSION__
           releaseName: Cursor BYOK v__VERSION__
-          releaseBody: ${{ needs.prepare.outputs.notes }}
+          releaseBody: ${{ contains(needs.prepare.outputs.version, '-') && 'Beta release. Download the installer for your platform from the assets below.' || 'Download the installer for your platform from the assets below.' }}
           releaseDraft: true
           prerelease: false
           uploadUpdaterJson: true
@@ -203,18 +196,10 @@ jobs:
           path: legacy-update/*
           if-no-files-found: error
 
-  workspace_symbols:
-    name: Build workspace-symbols VSIX
-    needs: prepare
-    if: needs.prepare.outputs.should_publish == 'true'
-    uses: ./.github/workflows/workspace-symbols.yml
-    permissions:
-      contents: read
-
   finalize:
     name: Publish GitHub Release
-    needs: [prepare, publish, workspace_symbols]
-    if: needs.prepare.outputs.should_publish == 'true' && needs.publish.result == 'success' && needs.workspace_symbols.result == 'success'
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.should_publish == 'true' && needs.publish.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -225,22 +210,16 @@ jobs:
           path: legacy-update
           merge-multiple: true
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: byok-workspace-symbols-vsix
-          path: vsix
-
       - name: Generate legacy update manifest
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-          NOTES: ${{ needs.prepare.outputs.notes }}
         run: |
           node .github/scripts/generate-legacy-update.mjs \
             --version "${VERSION}" \
             --repository "${GITHUB_REPOSITORY}" \
             --assets-dir legacy-update \
             --output legacy-update/update.json \
-            --notes "${NOTES}"
+            --notes "Cursor BYOK v${VERSION}"
 
       - name: Generate signed Windows portable update manifest
         env:
@@ -292,18 +271,8 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: gh release upload "v${VERSION}" legacy-update/* --clobber
 
-      - name: Upload workspace-symbols VSIX
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: gh release upload "v${VERSION}" vsix/byok-workspace-symbols-*.vsix vsix/byok-workspace-symbols-*.vsix.sha256 --clobber
-
       - name: Publish the completed release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.prepare.outputs.version }}
-        # tauri-action keeps the body of a draft left by an earlier attempt, so
-        # the notes are written again here.
-        run: |
-          node .github/scripts/release-notes.mjs "${VERSION}" release-notes.md
-          gh release edit "v${VERSION}" --draft=false --latest --notes-file release-notes.md
+        run: gh release edit "v${VERSION}" --draft=false --latest

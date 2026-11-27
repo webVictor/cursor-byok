@@ -6,15 +6,12 @@ use std::{
 
 use tokio::sync::Mutex;
 
-pub(crate) mod browser_bridge;
 pub mod codec;
 pub(crate) mod compat;
-pub(crate) mod devtools;
 pub(crate) mod edit;
 pub(crate) mod registry;
 pub mod runtime;
 mod schedule;
-pub mod semantic_search;
 pub(crate) mod stream;
 mod tool_call_dispatch;
 pub(crate) mod tool_call_result;
@@ -27,11 +24,9 @@ use crate::{
 };
 
 use self::schedule::{DeferredEdit, EditSchedule};
-use self::tool_call_result::ToolResultSender;
-pub use self::tool_call_result::{ToolCompletion, ToolResultReceiver};
+use self::tool_call_result::{ToolCompletion, ToolResultSender};
 use super::protocol::proto::agent::v1 as pb;
 use runtime::{CursorToolRuntime, ExecContext};
-use semantic_search::{SearchReply, SemanticPackage, Step};
 
 #[derive(Clone)]
 pub struct ToolDispatcher {
@@ -39,22 +34,13 @@ pub struct ToolDispatcher {
     results: ToolResultSender,
     search: WebSearch,
     fetch: WebFetch,
-    semantic: SemanticPackage,
+    store: Option<Store>,
     edit_schedule: Arc<Mutex<EditSchedule>>,
 }
 
 pub struct DispatchedTool {
     pub messages: Vec<pb::AgentServerMessage>,
     pub completion: Option<ToolCompletion>,
-}
-
-impl DispatchedTool {
-    fn pending() -> Self {
-        Self {
-            messages: Vec::new(),
-            completion: None,
-        }
-    }
 }
 
 pub struct ToolBatchState<'a> {
@@ -64,28 +50,22 @@ pub struct ToolBatchState<'a> {
     pub response_thinking: &'a str,
 }
 
+pub enum ClientToolEvent {
+    Completed(Box<ToolCompletion>),
+    Pending,
+}
+
 impl ToolDispatcher {
     pub fn new(runtime: CursorToolRuntime) -> Self {
-        Self::observed(runtime).0
-    }
-
-    /// Also hands out the results of work that finishes in the background.
-    pub fn observed(runtime: CursorToolRuntime) -> (Self, ToolResultReceiver) {
-        let (results, receiver) = tool_call_result::tool_result_channel();
-        let dispatcher = Self {
+        let (results, _) = tool_call_result::tool_result_channel();
+        Self {
             runtime,
             results,
             search: WebSearch::built_in(),
             fetch: WebFetch::built_in(),
-            semantic: SemanticPackage::built_in(),
+            store: None,
             edit_schedule: Arc::new(Mutex::new(EditSchedule::default())),
-        };
-        (dispatcher, receiver)
-    }
-
-    pub fn with_semantic(mut self, semantic: SemanticPackage) -> Self {
-        self.semantic = semantic;
-        self
+        }
     }
 
     pub fn with_results(
@@ -93,14 +73,13 @@ impl ToolDispatcher {
         results: ToolResultSender,
         store: Store,
         web_cache: WebCache,
-        semantic: SemanticPackage,
     ) -> Self {
         Self {
             runtime,
             results,
             search: WebSearch::managed(store.clone()),
-            fetch: WebFetch::managed(store, web_cache),
-            semantic,
+            fetch: WebFetch::managed(store.clone(), web_cache),
+            store: Some(store),
             edit_schedule: Arc::new(Mutex::new(EditSchedule::default())),
         }
     }
@@ -203,28 +182,6 @@ impl ToolDispatcher {
         self.runtime.interrupt_for_message().await
     }
 
-    /// Continues a search beside the conversation, which must stay responsive
-    /// while the program downloads.
-    pub fn continue_search(
-        &self,
-        reply: SearchReply,
-        emit: impl FnOnce(pb::AgentServerMessage) + Send + 'static,
-    ) {
-        let (runtime, results, semantic) = (
-            self.runtime.clone(),
-            self.results.clone(),
-            self.semantic.clone(),
-        );
-        tokio::spawn(async move {
-            match semantic_search::advance(reply, &runtime, &semantic).await {
-                Ok(Step::Send(message)) => emit(*message),
-                Ok(Step::Complete(completion)) => results.send(*completion),
-                Ok(Step::Interrupted) => {}
-                Err(error) => results.send_error(error),
-            }
-        });
-    }
-
     async fn start(
         &self,
         call: &ToolCall,
@@ -242,11 +199,11 @@ impl ToolDispatcher {
         let started = tool_call_dispatch::start(
             &self.runtime,
             &self.results,
-            &self.semantic,
             &call,
             message_index,
             dynamic_mcp,
             context,
+            self.store.as_ref(),
         )
         .await?;
         messages.extend(started.messages);
@@ -259,9 +216,9 @@ impl ToolDispatcher {
     pub async fn interaction_response(
         &self,
         response: &pb::InteractionResponse,
-    ) -> Result<DispatchedTool> {
+    ) -> Result<ClientToolEvent> {
         if self.runtime.is_interrupted(response.id).await {
-            return Ok(DispatchedTool::pending());
+            return Ok(ClientToolEvent::Pending);
         }
         let pending = match self.runtime.take_interaction(response.id).await {
             Some(pending) => pending,
@@ -270,14 +227,14 @@ impl ToolDispatcher {
                     id = response.id,
                     "ignoring duplicate terminal interaction response"
                 );
-                return Ok(DispatchedTool::pending());
+                return Ok(ClientToolEvent::Pending);
             }
             None => {
                 tracing::warn!(
                     id = response.id,
                     "ignoring response for unknown interaction"
                 );
-                return Ok(DispatchedTool::pending());
+                return Ok(ClientToolEvent::Pending);
             }
         };
         let call = pending.call.clone();
@@ -292,16 +249,22 @@ impl ToolDispatcher {
         {
             Ok(continuation) => continuation,
             Err(Error::Protocol(message)) => {
-                return Ok(validation_failure(&call, message));
+                return Ok(ClientToolEvent::Completed(Box::new(
+                    compat::failure_with_message(&call, message),
+                )));
             }
             Err(Error::Json(error)) => {
-                return Ok(validation_failure(&call, error.to_string()));
+                return Ok(ClientToolEvent::Completed(Box::new(
+                    compat::failure_with_message(&call, error.to_string()),
+                )));
             }
             Err(error) => return Err(error),
         };
-        Ok(DispatchedTool {
-            messages: continuation.messages,
-            completion: continuation.completion,
+        Ok(match continuation {
+            tool_call_dispatch::InteractionContinuation::Completed(completion) => {
+                ClientToolEvent::Completed(completion)
+            }
+            tool_call_dispatch::InteractionContinuation::Pending => ClientToolEvent::Pending,
         })
     }
 }

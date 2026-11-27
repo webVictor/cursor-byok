@@ -1,6 +1,4 @@
 //! Restores Conversation Messages and pending Tool state from a checkpoint.
-use futures_util::{stream, StreamExt, TryStreamExt};
-
 use crate::{
     cursor::{checkpoint::messages, protocol::proto::agent::v1 as pb},
     model::CanonicalMessage,
@@ -9,8 +7,6 @@ use crate::{
 };
 
 use super::CheckpointBuilder;
-
-const ROOT_READ_WINDOW: usize = 4;
 
 impl CheckpointBuilder {
     pub async fn import_prefetched(&self, blobs: &[pb::PreFetchedBlob]) -> Result<()> {
@@ -31,32 +27,23 @@ impl CheckpointBuilder {
         &self,
         state: Option<&pb::ConversationStateStructure>,
     ) -> Result<Vec<CanonicalMessage>> {
+        let mut messages = Vec::new();
         let Some(state) = state else {
-            return Ok(Vec::new());
+            return Ok(messages);
         };
-        let ids = state
-            .root_prompt_messages_json
-            .iter()
-            .map(|raw| BlobId::from_bytes(raw))
-            .collect::<Result<Vec<_>>>()?;
-        // Keep a small window over the client connection without reordering the history.
-        let sync = self.sync.clone();
-        let mut messages: Vec<_> = stream::iter(ids.into_iter().enumerate())
-            .map(move |(ordinal, id)| {
-                let sync = sync.clone();
-                async move {
-                    let Some(data) = sync.get(&id).await? else {
-                        return Err(Error::Protocol(format!(
-                            "missing message Blob {}",
-                            id.to_base64()
-                        )));
-                    };
-                    messages::decode(&data, format!("cursor-root:{}:{ordinal}", id.to_base64()))
-                }
-            })
-            .buffered(ROOT_READ_WINDOW)
-            .try_collect()
-            .await?;
+        for (ordinal, raw_id) in state.root_prompt_messages_json.iter().enumerate() {
+            let id = BlobId::from_bytes(raw_id)?;
+            let Some(data) = self.sync.get(&id).await? else {
+                return Err(Error::Protocol(format!(
+                    "missing message Blob {}",
+                    id.to_base64()
+                )));
+            };
+            messages.push(messages::decode(
+                &data,
+                format!("cursor-root:{}:{ordinal}", id.to_base64()),
+            )?);
+        }
         // Cursor can hand back a root list that still carries an abandoned
         // pending tool round. Canonical history has to be well-formed before it
         // is persisted, so settle the pairs here rather than at projection time.

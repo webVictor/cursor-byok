@@ -1,12 +1,9 @@
 //! Dispatches Tool calls to their execution adapters.
-mod devtools;
 mod edit;
 mod exec;
 mod interaction;
 mod local;
-
-#[cfg(test)]
-mod devtools_tests;
+mod search;
 
 use std::collections::BTreeMap;
 
@@ -14,13 +11,13 @@ use crate::{
     cursor::protocol::proto::agent::v1 as pb,
     model::ToolCall,
     search::{WebFetch, WebSearch},
+    store::Store,
     Error, Result,
 };
 
 use super::{
     compat,
     runtime::{CursorToolRuntime, ExecContext, PendingInteraction},
-    semantic_search::{self, SemanticPackage},
     tool_call_result::{ToolCompletion, ToolResultSender},
 };
 
@@ -29,32 +26,24 @@ pub(super) struct ToolStart {
     pub completion: Option<ToolCompletion>,
 }
 
-impl ToolStart {
-    fn pending() -> Self {
-        Self {
-            messages: Vec::new(),
-            completion: None,
-        }
-    }
+pub(super) enum InteractionContinuation {
+    Completed(Box<ToolCompletion>),
+    Pending,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn start(
     runtime: &CursorToolRuntime,
     results: &ToolResultSender,
-    package: &SemanticPackage,
     call: &ToolCall,
     message_index: usize,
     dynamic_mcp: &BTreeMap<String, pb::McpToolDefinition>,
     context: &ExecContext,
+    store: Option<&Store>,
 ) -> Result<ToolStart> {
     if let Some(definition) = dynamic_mcp.get(&call.name) {
         return exec::start_dynamic(runtime, call, definition, context).await;
     }
 
-    if devtools::is_local_mcp(call) {
-        return devtools::start(runtime, results, call).await;
-    }
     if is_mcp_auth(call) {
         return interaction::start(runtime, call).await;
     }
@@ -71,22 +60,11 @@ pub(super) async fn start(
         | "callmcptool" | "fetchmcpresource" | "getmcptools" => {
             exec::start(runtime, call, context).await
         }
-        "semanticsearch" => Ok(
-            match semantic_search::start(runtime, package, call, context).await? {
-                Ok(message) => ToolStart {
-                    messages: vec![message],
-                    completion: None,
-                },
-                Err(completion) => ToolStart {
-                    messages: Vec::new(),
-                    completion: Some(completion),
-                },
-            },
-        ),
         "write" | "strreplace" | "editnotebook" => edit::start(runtime, call, context).await,
         "askquestion" | "websearch" | "webfetch" | "switchmode" | "createplan"
         | "generateimage" => interaction::start(runtime, call).await,
         "todowrite" | "updatecurrentstep" => local::start(call, message_index),
+        "semblesearch" | "semblefindrelated" => search::start(results, call, store.cloned()),
         _ => Ok(unavailable_tool(call)),
     }
 }
@@ -162,10 +140,7 @@ pub(super) async fn resume_interaction(
     fetch: &WebFetch,
     pending: PendingInteraction,
     response: &pb::InteractionResponse,
-) -> Result<ToolStart> {
-    if devtools::is_local_run(&pending.call) {
-        return devtools::resume(results, pending, response);
-    }
+) -> Result<InteractionContinuation> {
     interaction::resume(results, search, fetch, pending, response).await
 }
 

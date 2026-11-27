@@ -169,8 +169,7 @@ fn tool_identifier(name: &str, dynamic_tools: &HashSet<String>) -> String {
         return name.into();
     }
     match name {
-        "CallMcpTool" => "MCP".into(),
-        "SemanticSearch" => "SEMANTIC_SEARCH_FULL".into(),
+        "CallMcpTool" | "SembleSearch" | "SembleFindRelated" => "MCP".into(),
         "CreatePlan" => "CREATE_PLAN_V2".into(),
         "UpdateCurrentStep" => "COMMUNICATE_UPDATE".into(),
         _ => name
@@ -245,7 +244,7 @@ fn wire_content(content: &ProjectedContent, model: &str) -> Result<Value> {
             "toolCallId": result.call_id,
             "toolName": result.name,
             "result": result.content,
-            "experimental_content": if result.provider_parts.is_empty() {json!([{"type":"text", "text":result.content}])} else {wire_content(&ProjectedContent::Parts(result.provider_parts.clone()), model)?},
+            "experimental_content": [{"type":"text", "text":result.content}],
             "isError": result.is_error,
         }]),
     })

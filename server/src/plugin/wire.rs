@@ -31,10 +31,8 @@ pub fn llm_request(invocation: &ModelInvocation) -> Result<serde_json::Value> {
             "effort": request.model.reasoning.effort,
         },
         "latency": match request.model.latency {
-            ModelLatency::Standard => "standard",
-            ModelLatency::DefaultTier => "default",
             ModelLatency::Fast => "fast",
-            ModelLatency::Ultrafast => "ultrafast",
+            _ => "standard",
         },
         "maxOutputTokens": request.model.max_output_tokens,
         "cacheKey": invocation.conversation_id,

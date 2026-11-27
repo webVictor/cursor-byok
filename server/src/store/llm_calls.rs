@@ -274,23 +274,18 @@ impl Store {
         Ok(())
     }
 
-    /// Only the model about to read the history: another model's tokenizer, or
-    /// a bridge that trims what it forwards, counts the same messages differently.
     pub(crate) async fn latest_context_usage(
         &self,
         conversation_id: &str,
-        model_hash: &str,
     ) -> Result<Option<ContextUsageAnchor>> {
         let row = sqlx::query(
             "SELECT usage_json, message_count FROM llm_calls
-             WHERE conversation_id = ? AND model_hash = ?
-               AND call_id NOT LIKE '%:vision'
-               AND json_extract(usage_json, '$.context_input_tokens') > 0
+             WHERE conversation_id = ?
+               AND json_extract(usage_json, '$.context_input_tokens') IS NOT NULL
              ORDER BY created_at_ms DESC, rowid DESC
              LIMIT 1",
         )
         .bind(conversation_id)
-        .bind(model_hash)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
@@ -311,17 +306,15 @@ impl Store {
     }
 
     pub async fn llm_calls(&self, limit: i64) -> Result<Vec<LlmCallSummary>> {
-        let rows = sqlx::query(&format!(
-            "{CALL_SUMMARY_SQL} ORDER BY l.created_at_ms DESC LIMIT ?"
-        ))
-        .bind(limit.clamp(1, 500))
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = sqlx::query("SELECT * FROM llm_calls ORDER BY created_at_ms DESC LIMIT ?")
+            .bind(limit.clamp(1, 500))
+            .fetch_all(&self.pool)
+            .await?;
         rows.into_iter().map(summary_from_row).collect()
     }
 
     pub async fn llm_call(&self, call_id: &str) -> Result<Option<LlmCallSummary>> {
-        sqlx::query(&format!("{CALL_SUMMARY_SQL} WHERE l.call_id = ?"))
+        sqlx::query("SELECT * FROM llm_calls WHERE call_id = ?")
             .bind(call_id)
             .fetch_optional(&self.pool)
             .await?
@@ -363,21 +356,6 @@ impl Store {
             .collect()
     }
 }
-
-const CALL_SUMMARY_SQL: &str = "SELECT
-    l.call_id, l.run_id, l.conversation_id, l.provider_call_index, l.model_hash,
-    l.provider_type, l.provider_url, l.request_type, l.request_url, l.model_id, l.display_name,
-    l.reasoning_effort, l.fast, l.status, l.finish_reason, l.created_at_ms, l.request_started_at_ms,
-    l.response_headers_at_ms, l.first_event_at_ms, l.first_text_at_ms, l.first_valid_response_at_ms,
-    l.finished_at_ms, l.queue_ms, l.ttfb_ms, l.ttft_ms, l.ttfr_ms, l.duration_ms, l.input_tokens,
-    l.output_tokens, l.total_tokens, l.cache_read_tokens, l.cache_write_tokens, l.reasoning_tokens,
-    l.usage_json, l.message_count, l.tool_count, l.request_bytes, l.response_bytes, l.stream_event_count,
-    l.http_status, l.error_kind, l.error_message, l.detailed, r.run_kind, r.subagent_kind,
-    CASE WHEN r.run_id IS NOT NULL THEN (
-        SELECT COUNT(*) FROM tool_rounds tr JOIN tool_round_calls tc USING (round_id)
-        WHERE tr.run_id = l.run_id AND tc.model_call_id = l.call_id
-    ) END AS launched_tool_count
-    FROM llm_calls l LEFT JOIN runs r ON r.run_id = l.run_id";
 
 fn as_i64(value: Option<u64>) -> Option<i64> {
     value.map(|value| value.min(i64::MAX as u64) as i64)
@@ -424,9 +402,6 @@ fn summary_from_row(row: sqlx::sqlite::SqliteRow) -> Result<LlmCallSummary> {
             .transpose()?,
         message_count: row.try_get("message_count")?,
         tool_count: row.try_get("tool_count")?,
-        launched_tool_count: row.try_get("launched_tool_count")?,
-        run_kind: row.try_get("run_kind")?,
-        subagent_kind: row.try_get("subagent_kind")?,
         request_bytes: row.try_get("request_bytes")?,
         response_bytes: row.try_get("response_bytes")?,
         stream_event_count: row.try_get("stream_event_count")?,
@@ -500,10 +475,6 @@ mod tests {
             ("call-a-1", "model-a", 100_u64, 3_usize),
             ("call-b", "model-b", 200_u64, 5_usize),
             ("call-a-2", "model-a", 300_u64, 7_usize),
-            // An ACP bridge answers a queued sibling tool call without a model
-            // request and reports zero for it; that measures nothing.
-            ("call-sibling", "model-a", 0_u64, 9_usize),
-            ("call-reader:vision", "reader", 50_u64, 1_usize),
         ] {
             store
                 .start_llm_call(&NewLlmCall {
@@ -542,93 +513,12 @@ mod tests {
         }
 
         assert_eq!(
-            store
-                .latest_context_usage("conversation", "model-a")
-                .await
-                .unwrap(),
+            store.latest_context_usage("conversation").await.unwrap(),
             Some(ContextUsageAnchor {
                 context_input_tokens: 300,
                 message_count: 7,
             })
         );
-        assert_eq!(
-            store
-                .latest_context_usage("other", "model-a")
-                .await
-                .unwrap(),
-            None
-        );
-    }
-
-    /// Each model counts the same history in its own tokens: a bridge reported
-    /// 374k for a conversation GLM counts at 1.26M. Anchored on the other
-    /// model's count, the switched-to model was sent a prompt over its window
-    /// with no compaction first.
-    #[tokio::test]
-    async fn context_usage_is_measured_by_the_model_that_will_read_it() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::connect(&format!(
-            "sqlite://{}",
-            directory.path().join("test.db").display()
-        ))
-        .await
-        .unwrap();
-        for (call_id, model, context_input_tokens, message_count) in [
-            ("call-glm", "glm", 900_000_u64, 10_usize),
-            ("call-bridge", "bridge", 374_000_u64, 2_000_usize),
-        ] {
-            store
-                .start_llm_call(&NewLlmCall {
-                    call_id: call_id.into(),
-                    run_id: format!("run-{call_id}"),
-                    conversation_id: "conversation".into(),
-                    provider_call_index: 0,
-                    model_hash: model.into(),
-                    provider_type: ProviderType::Plugin,
-                    provider_url: "plugin://test".into(),
-                    request_type: ProviderType::Plugin,
-                    request_url: "plugin://test".into(),
-                    model_id: model.into(),
-                    display_name: model.into(),
-                    reasoning_effort: None,
-                    fast: false,
-                    message_count,
-                    tool_count: 0,
-                    detailed: false,
-                })
-                .await
-                .unwrap();
-            store
-                .record_llm_usage(
-                    call_id,
-                    Usage {
-                        input_tokens: Some(context_input_tokens),
-                        context_input_tokens: Some(context_input_tokens),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-        }
-
-        assert_eq!(
-            store
-                .latest_context_usage("conversation", "glm")
-                .await
-                .unwrap(),
-            Some(ContextUsageAnchor {
-                context_input_tokens: 900_000,
-                message_count: 10,
-            }),
-            "the newer bridge count must not stand for GLM's"
-        );
-        assert_eq!(
-            store
-                .latest_context_usage("conversation", "never-used")
-                .await
-                .unwrap(),
-            None,
-            "a model that never read the conversation has no count to reuse"
-        );
+        assert_eq!(store.latest_context_usage("other").await.unwrap(), None);
     }
 }

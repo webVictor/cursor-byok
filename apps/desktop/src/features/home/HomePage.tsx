@@ -10,8 +10,7 @@ import { PageActions } from "../../shell/PageActions";
 import { appStore, useAppStore } from "../../shared/store/appStore";
 import { formatTimeInput, parseTimeInput } from "../../shared/utils/parseTimeInput";
 import { modelProviderName } from "../../shared/utils/modelProvider";
-import { flatColorOrganizationIcon, providerIcon } from "../../shared/ui/icons";
-import { modelLogo } from "../../shared/utils/brandIcons";
+import { claudeIcon, flatColorOrganizationIcon, openAiIcon } from "../../shared/ui/icons";
 import { useI18n } from "../../i18n/store";
 
 type TimeRange = { startMs: number; endMs: number };
@@ -21,7 +20,7 @@ const DAY_MS = 24 * 60 * 60_000;
 
 function contributionCalendarData(overview: Overview, endMs: number) {
   const tokensByDate = new Map<string, number>();
-  for (const bucket of overview.series) {
+  for (const bucket of overview.token_usage_series) {
     const date = new Date(bucket.bucket_start_ms).toISOString().slice(0, 10);
     const tokens = bucket.input_tokens + bucket.cache_read_tokens + bucket.cache_write_tokens + bucket.output_tokens;
     tokensByDate.set(date, (tokensByDate.get(date) ?? 0) + tokens);
@@ -85,7 +84,7 @@ export function HomePage() {
   }, [preset, customRange, overview, refreshVersion, appliedModels]);
 
   const filteredOverview = rangeOverview ?? overview;
-  const dailyTokenUsage = filteredOverview.series.map((bucket) => ({
+  const dailyTokenUsage = filteredOverview.token_usage_series.map((bucket) => ({
     bucketStartMs: bucket.bucket_start_ms,
     inputTokens: bucket.input_tokens,
     cacheReadTokens: bucket.cache_read_tokens,
@@ -93,6 +92,15 @@ export function HomePage() {
     outputTokens: bucket.output_tokens,
   }));
   const contribution = contributionCalendarData(filteredOverview, selectedRange?.endMs ?? Date.now());
+  const metrics = {
+    llmCalls: filteredOverview.metrics.llm_calls,
+    successfulCalls: filteredOverview.metrics.successful_calls,
+    failedCalls: filteredOverview.metrics.failed_calls,
+    tokenUsage: filteredOverview.metrics.token_usage,
+    promptTokens: filteredOverview.metrics.prompt_tokens,
+    cacheReadTokens: filteredOverview.metrics.cache_read_tokens,
+    cacheWriteTokens: filteredOverview.metrics.cache_write_tokens,
+  };
   const openCustom = (open: boolean) => {
     if (open && !customStart && !customEnd) {
       const now = new Date();
@@ -131,13 +139,13 @@ export function HomePage() {
     await appStore.refresh();
     setRefreshVersion((version) => version + 1);
   };
+  const iconFor = (type: string) => type === "anthropic" ? claudeIcon : openAiIcon;
   const modelOptions = [
     ...models.map((model) => ({
       value: model.model_hash,
       label: model.display_name,
       group: modelProviderName(model),
-      iconMask: modelLogo(model),
-      icon: providerIcon,
+      icon: iconFor(model.type),
     })),
     ...plugins.flatMap((plugin) => plugin.providers.flatMap((provider) =>
       provider.configured ? provider.models.filter((model) => model.enabled).map((model) => ({
@@ -155,13 +163,13 @@ export function HomePage() {
       estimatedHeight: 240,
       content: <DailyTokenUsageChart
         data={dailyTokenUsage}
-        granularity={filteredOverview.granularity}
+        granularity={filteredOverview.token_usage_granularity}
       />,
     },
     {
       key: "metrics",
-      estimatedHeight: 132,
-      content: <HomeMetrics metrics={filteredOverview.metrics} series={filteredOverview.series} granularity={filteredOverview.granularity} />,
+      estimatedHeight: 130,
+      content: <HomeMetrics data={metrics} refreshVersion={refreshVersion} />,
     },
 
     {

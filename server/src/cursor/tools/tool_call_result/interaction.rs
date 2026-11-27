@@ -110,18 +110,9 @@ pub(crate) fn from_interaction(
                 (rejected.reason.clone(), true)
             }
             pb::generate_image_request_response::Result::Approved(_) => {
-                // This build has no server-side image executor. Report it as a
-                // failed tool so the model can continue the turn; a Provider
-                // error here aborts the whole run and every in-flight tool.
-                let error = "GenerateImage is unavailable: no image executor is configured";
-                tool.result = Some(pb::GenerateImageResult {
-                    result: Some(pb::generate_image_result::Result::Error(
-                        pb::GenerateImageError {
-                            error: error.into(),
-                        },
-                    )),
-                });
-                (error.into(), true)
+                return Err(Error::Provider(
+                    "GenerateImage requires a configured server-side image executor".into(),
+                ));
             }
         },
         (Some(Tool::McpAuthToolCall(tool)), Some(Response::McpAuthRequestResponse(value))) => {
@@ -183,23 +174,20 @@ pub(crate) fn complete_web_search(
     };
     let (output, is_error) = match outcome {
         Ok(hits) => {
-            let output = if hits.is_empty() {
-                "No web search results found.".into()
-            } else {
-                hits.iter()
-                    .enumerate()
-                    .map(|(index, hit)| {
-                        format!(
-                            "{}. {}\nURL: {}\n{}",
-                            index + 1,
-                            hit.title,
-                            hit.url,
-                            hit.chunk
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
-            };
+            let output = hits
+                .iter()
+                .enumerate()
+                .map(|(index, hit)| {
+                    format!(
+                        "{}. {}\nURL: {}\n{}",
+                        index + 1,
+                        hit.title,
+                        hit.url,
+                        hit.chunk
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
             tool.result = Some(pb::WebSearchResult {
                 result: Some(pb::web_search_result::Result::Success(
                     pb::WebSearchSuccess {

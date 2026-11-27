@@ -11,11 +11,8 @@ const TAB_SETTINGS_KEY: &str = "cursor_tab";
 const DESKTOP_SETTINGS_KEY: &str = "desktop_lifecycle";
 const COMMIT_SETTINGS_KEY: &str = "commit_settings";
 const CURSOR_TAKEOVER_ENABLED_KEY: &str = "cursor_takeover_enabled";
+const PRICING_SETTINGS_KEY: &str = "token_pricing";
 const EXTERNAL_API_SETTINGS_KEY: &str = "external_api";
-const RELAY_SETTINGS_KEY: &str = "remote_relay";
-const REMOTE_ENABLED_KEY: &str = "remote_enabled";
-const REMOTE_IDENTITY_KEY: &str = "remote_identity";
-const REMOTE_DEVICES_KEY: &str = "remote_devices";
 
 /// Embedded default system prompts for commit message generation.
 pub const DEFAULT_COMMIT_PROMPT_ZH_CN: &str = include_str!("../../prompt/cursor/commit/zh-CN.md");
@@ -27,8 +24,6 @@ pub const PUBLIC_TAB_SERVICE_URL: &str = "https://tab.leokun.cn";
 pub struct PortSettings {
     pub proxy_port: u16,
     pub service_port: u16,
-    #[serde(default)]
-    pub inference_port: u16,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -37,47 +32,21 @@ pub struct ExternalApiSettings {
     pub api_key: String,
 }
 
-/// An open iroh relay anyone may use; it forwards encrypted traffic it cannot read.
-pub const PUBLIC_RELAY_URL: &str = "https://relay-hk1.baocode.dev";
-
-/// The server that connects phones which cannot reach this computer; none when empty.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct RelaySettings {
-    pub address: String,
-    pub token: String,
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TokenPricingSettings {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+    pub cache_read_per_million: f64,
+    pub cache_write_per_million: f64,
 }
 
-/// A phone on mobile data reaches a computer that never set a relay up.
-impl Default for RelaySettings {
+impl Default for TokenPricingSettings {
     fn default() -> Self {
         Self {
-            address: PUBLIC_RELAY_URL.into(),
-            token: String::new(),
-        }
-    }
-}
-
-/// What makes this computer the one its phones paired with.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub(crate) struct RemoteIdentity {
-    pub key: [u8; 32],
-    pub port: u16,
-}
-
-/// A phone that paired; its token itself is kept only there.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub(crate) struct RemoteDevice {
-    pub id: String,
-    pub name: String,
-    pub paired_at_ms: i64,
-    pub token_hash: [u8; 32],
-}
-
-impl RelaySettings {
-    pub fn trimmed(self) -> Self {
-        Self {
-            address: self.address.trim().to_owned(),
-            token: self.token.trim().to_owned(),
+            input_per_million: 5.0,
+            output_per_million: 25.0,
+            cache_read_per_million: 0.5,
+            cache_write_per_million: 6.25,
         }
     }
 }
@@ -282,63 +251,6 @@ impl Store {
         Ok(settings)
     }
 
-    pub async fn relay_settings(&self) -> Result<RelaySettings> {
-        Ok(self.setting(RELAY_SETTINGS_KEY).await?.unwrap_or_default())
-    }
-
-    pub async fn set_relay_settings(&self, settings: &RelaySettings) -> Result<()> {
-        self.set_setting(RELAY_SETTINGS_KEY, settings).await
-    }
-
-    /// Whether phones were let in when the app last ran.
-    pub(crate) async fn remote_enabled(&self) -> Result<bool> {
-        Ok(self.setting(REMOTE_ENABLED_KEY).await?.unwrap_or(false))
-    }
-
-    pub(crate) async fn set_remote_enabled(&self, enabled: bool) -> Result<()> {
-        self.set_setting(REMOTE_ENABLED_KEY, &enabled).await
-    }
-
-    pub(crate) async fn remote_identity(&self) -> Result<Option<RemoteIdentity>> {
-        self.setting(REMOTE_IDENTITY_KEY).await
-    }
-
-    pub(crate) async fn set_remote_identity(&self, identity: &RemoteIdentity) -> Result<()> {
-        self.set_setting(REMOTE_IDENTITY_KEY, identity).await
-    }
-
-    pub(crate) async fn remote_devices(&self) -> Result<Vec<RemoteDevice>> {
-        Ok(self.setting(REMOTE_DEVICES_KEY).await?.unwrap_or_default())
-    }
-
-    pub(crate) async fn set_remote_devices(&self, devices: &[RemoteDevice]) -> Result<()> {
-        self.set_setting(REMOTE_DEVICES_KEY, devices).await
-    }
-
-    async fn setting<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(key)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(value
-            .map(|value| serde_json::from_str(&value))
-            .transpose()?)
-    }
-
-    async fn set_setting<T: Serialize + ?Sized>(&self, key: &str, value: &T) -> Result<()> {
-        let value_json = serde_json::to_string(value)?;
-        let _write = self.writes.lock().await;
-        sqlx::query("INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms")
-            .bind(key)
-            .bind(value_json)
-            .bind(now_ms())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     pub(crate) async fn cursor_takeover_enabled(&self) -> Result<bool> {
         let value = sqlx::query_scalar::<_, String>(
             "SELECT value_json FROM service_settings WHERE setting_key = ?",
@@ -348,7 +260,7 @@ impl Store {
         .await?;
         value
             .map(|value| serde_json::from_str(&value).map_err(Into::into))
-            .unwrap_or(Ok(false))
+            .unwrap_or(Ok(true))
     }
 
     pub(crate) async fn set_cursor_takeover_enabled(&self, enabled: bool) -> Result<()> {
@@ -496,6 +408,12 @@ impl Store {
         Ok(())
     }
 
+    pub async fn set_service_port(&self, port: u16) -> Result<()> {
+        let mut settings = self.port_settings().await?;
+        settings.service_port = port;
+        self.set_port_settings(settings).await
+    }
+
     pub async fn set_proxy_port(&self, port: u16) -> Result<()> {
         let mut settings = self.port_settings().await?;
         settings.proxy_port = port;
@@ -558,14 +476,43 @@ impl Store {
         .await?;
         Ok(settings)
     }
+
+    pub async fn pricing_settings(&self) -> Result<TokenPricingSettings> {
+        let value = sqlx::query_scalar::<_, String>(
+            "SELECT value_json FROM service_settings WHERE setting_key = ?",
+        )
+        .bind(PRICING_SETTINGS_KEY)
+        .fetch_optional(&self.pool)
+        .await?;
+        value
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .unwrap_or_else(|| Ok(TokenPricingSettings::default()))
+    }
+
+    pub async fn set_pricing_settings(
+        &self,
+        settings: TokenPricingSettings,
+    ) -> Result<TokenPricingSettings> {
+        let value_json = serde_json::to_string(&settings)?;
+        let _write = self.writes.lock().await;
+        sqlx::query(
+            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(PRICING_SETTINGS_KEY)
+        .bind(value_json)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(settings)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         read_proxy_settings, CommitPromptLocale, CommitSettings, ExternalApiSettings, ProxyMode,
-        ProxySettingsInput, ProxySettingsSecret, Store, DEFAULT_COMMIT_PROMPT_EN_US,
-        DEFAULT_COMMIT_PROMPT_ZH_CN, PROXY_SETTINGS_KEY,
+        ProxySettingsInput, ProxySettingsSecret, Store, TokenPricingSettings,
+        DEFAULT_COMMIT_PROMPT_EN_US, DEFAULT_COMMIT_PROMPT_ZH_CN, PROXY_SETTINGS_KEY,
     };
 
     /// The `outbound_proxy` row exactly as builds before the `system` -> `default`
@@ -679,20 +626,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_restores_only_an_explicitly_enabled_local_proxy() {
+    async fn token_pricing_settings_persists_and_reads_back() {
         let directory = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}", directory.path().join("test.db").display());
         let store = Store::connect(&url).await.unwrap();
-        assert!(!store.cursor_takeover_enabled().await.unwrap());
-        store.set_cursor_takeover_enabled(true).await.unwrap();
-        assert!(Store::connect(&url)
-            .await
-            .unwrap()
-            .cursor_takeover_enabled()
-            .await
-            .unwrap());
-        store.set_cursor_takeover_enabled(false).await.unwrap();
-        assert!(!store.cursor_takeover_enabled().await.unwrap());
+
+        assert_eq!(
+            store.pricing_settings().await.unwrap(),
+            TokenPricingSettings::default()
+        );
+
+        let custom = TokenPricingSettings {
+            input_per_million: 3.0,
+            output_per_million: 15.0,
+            cache_read_per_million: 0.3,
+            cache_write_per_million: 3.75,
+        };
+        let saved = store.set_pricing_settings(custom).await.unwrap();
+        assert_eq!(saved, custom);
+
+        assert_eq!(store.pricing_settings().await.unwrap(), custom);
     }
 
     #[tokio::test]

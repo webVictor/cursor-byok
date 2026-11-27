@@ -10,12 +10,6 @@ permissions:
   contents: read
 
 jobs:
-  workspace_symbols:
-    name: Build workspace-symbols VSIX
-    uses: ./.github/workflows/workspace-symbols.yml
-    permissions:
-      contents: read
-
   build:
     name: Build (${{ matrix.platform }})
     strategy:
@@ -28,10 +22,8 @@ jobs:
             target: ""
             artifact: cursor-byok-windows-x86_64
             path: target/release/bundle/nsis/*.exe
-          # Cross-compiled: hosted arm64 runners are often out of capacity, and a
-          # job that gets none is cancelled after 15 minutes.
           - platform: macos-aarch64
-            os: macos-15-intel
+            os: macos-15
             args: "--bundles dmg --target aarch64-apple-darwin"
             target: aarch64-apple-darwin
             artifact: cursor-byok-macos-aarch64

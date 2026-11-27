@@ -150,7 +150,6 @@ impl ConversationOutput {
         }
         let mut worker = CheckpointWorker::spawn(
             self.store.clone(),
-            self.core.history.clone(),
             self.checkpoint.clone(),
             self.handle.clone(),
             self.context.mode,
@@ -173,10 +172,6 @@ impl ConversationOutput {
         let mut context_tokens = None::<u64>;
         let mut ready = VecDeque::new();
         let mut presentation = StepBuffer::default();
-        let upstream = self
-            .registry
-            .upstream_retries()
-            .of(&self.context.exec.conversation_id);
 
         loop {
             if self.superseded.is_cancelled() {
@@ -202,9 +197,6 @@ impl ConversationOutput {
                     failure = worker.failures.recv(), if checkpoint_worker_open => Input::CheckpointFailure(failure),
                 }
             };
-            if let Input::Event(Some(event)) = &input {
-                upstream.hear(event);
-            }
             match input {
                 Input::CheckpointFailure(Some(error)) => return Err(error),
                 Input::CheckpointFailure(None) => {
@@ -424,7 +416,7 @@ impl ConversationOutput {
                             }
                         }
                         if !self.context.compacting {
-                            context_tokens = usage.measured_context_tokens().or(context_tokens);
+                            context_tokens = usage.context_input_tokens;
                         }
                         match &mut turn_usage {
                             Some(total) => *total += usage,
@@ -590,10 +582,9 @@ impl ConversationOutput {
                                 })
                                 .await
                                 .map_err(|_| Error::Protocol("checkpoint worker closed".into()))?;
-                            match self
-                                .await_checkpoint(receiver)
-                                .await?
-                                .map_err(|error| Error::Protocol(error.to_string()))
+                            match receiver
+                                .await
+                                .map_err(|_| Error::Protocol("checkpoint worker stopped".into()))?
                             {
                                 Ok(checkpoint) => {
                                     context_tokens = checkpoint_context_tokens(&checkpoint);
@@ -627,7 +618,10 @@ impl ConversationOutput {
                                 })
                                 .await
                                 .map_err(|_| Error::Protocol("checkpoint worker closed".into()))?;
-                            match self.await_checkpoint(receiver).await? {
+                            match receiver
+                                .await
+                                .map_err(|_| Error::Protocol("checkpoint worker stopped".into()))?
+                            {
                                 Ok(checkpoints) => {
                                     final_checkpoint = Some(checkpoints);
                                     state.barrier.complete(Ok(()));
@@ -668,9 +662,9 @@ impl ConversationOutput {
                                 })
                                 .await
                                 .map_err(|_| Error::Protocol("checkpoint worker closed".into()))?;
-                            let result = self
-                                .await_checkpoint(published)
-                                .await?
+                            let result = published
+                                .await
+                                .map_err(|_| Error::Protocol("checkpoint worker stopped".into()))?
                                 .map_err(Error::Protocol);
                             match result {
                                 Ok(()) => state.barrier.complete(Ok(())),
@@ -717,9 +711,11 @@ impl ConversationOutput {
                                 .await
                                 .map_err(|_| Error::Protocol("checkpoint worker closed".into()))?;
                             if requires_ready {
-                                let result = self
-                                    .await_checkpoint(published)
-                                    .await?
+                                let result = published
+                                    .await
+                                    .map_err(|_| {
+                                        Error::Protocol("checkpoint worker stopped".into())
+                                    })?
                                     .map_err(Error::Protocol);
                                 match result {
                                     Ok(()) => state.barrier.complete(Ok(())),
@@ -792,15 +788,6 @@ impl ConversationOutput {
         for id in self.tool_runtime.drain_running().await {
             let _ = self.handle.emit(&codec::abort(id));
         }
-    }
-
-    /// Awaits one checkpoint result while staying responsive to being
-    /// superseded.
-    async fn await_checkpoint<T, E>(
-        &self,
-        receiver: oneshot::Receiver<std::result::Result<T, E>>,
-    ) -> Result<std::result::Result<T, E>> {
-        await_checkpoint(&self.superseded, receiver).await
     }
 
     async fn forward_completion(
@@ -974,7 +961,6 @@ impl ConversationOutput {
                         event_id,
                         target_run_id: None,
                         messages: vec![message],
-                        finished_subagents: Vec::new(),
                         delivery: MessageDelivery::BreakMessages,
                     },
                 )
@@ -1015,27 +1001,8 @@ fn cursor_error(failure: RunFailure) -> Error {
     match failure {
         RunFailure::Protocol(message) => Error::Protocol(message),
         RunFailure::Provider(message) => Error::Provider(message),
-        RunFailure::ProviderRefusal(message) => Error::ProviderRefusal(message),
         RunFailure::Store(message) => Error::Store(message),
         RunFailure::Client(message) => Error::Protocol(message),
-    }
-}
-
-/// Awaits one checkpoint result while staying responsive to being superseded.
-///
-/// The checkpoint worker publishes through the client's KV store, which blocks
-/// until Cursor acknowledges. A run that has already been replaced must not
-/// keep its transport alive for that wait: logs show a cancelled run holding
-/// on for the full KV timeout because this await ignored the supersede token.
-async fn await_checkpoint<T, E>(
-    superseded: &CancellationToken,
-    receiver: oneshot::Receiver<std::result::Result<T, E>>,
-) -> Result<std::result::Result<T, E>> {
-    tokio::select! {
-        biased;
-        _ = superseded.cancelled() => Err(Error::Cancelled),
-        result = receiver => result
-            .map_err(|_| Error::Protocol("checkpoint worker stopped".into())),
     }
 }
 
@@ -1079,17 +1046,16 @@ pub(crate) fn finish_failed(handle: &TransportHandle, error: &Error) -> Result<(
         details: Vec::new(),
     };
     let stream_error = match error {
-        Error::Provider(_) | Error::ProviderRefusal(_) | Error::Http(_) => {
-            let refused = matches!(error, Error::ProviderRefusal(_));
+        Error::Provider(_) | Error::Http(_) => {
             let detail = ai::ErrorDetails {
                 error: ai::error_details::Error::ProviderError as i32,
                 details: Some(ai::CustomErrorDetails {
                     title: "Provider Error".into(),
                     detail: error.to_string(),
                     allow_command_links_potentially_unsafe_please_only_use_for_handwritten_trusted_markdown: Some(true),
-                    is_retryable: Some(!refused),
+                    is_retryable: Some(true),
                     show_request_id: Some(true),
-                    should_show_immediate_error: Some(refused),
+                    should_show_immediate_error: Some(false),
                 }),
                 is_expected: Some(true),
             };
@@ -1137,11 +1103,8 @@ fn checkpoint_context_tokens(checkpoint: &pb::ConversationStateStructure) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use super::{accept_tool_completion, await_checkpoint, checkpoint_context_tokens};
+    use super::{accept_tool_completion, checkpoint_context_tokens};
     use crate::{cursor::protocol::proto::agent::v1 as pb, run::CommandResult, Error};
-    use std::time::Duration;
-    use tokio::sync::oneshot;
-    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn compacted_checkpoint_replaces_the_in_memory_context_usage() {
@@ -1173,42 +1136,5 @@ mod tests {
             accept_tool_completion(CommandResult::StaleTarget, "request", "run", "call"),
             Err(Error::RunNotFound(request_id)) if request_id == "request"
         ));
-    }
-
-    /// The checkpoint worker blocks on the client's KV acknowledgement. A run
-    /// that has been replaced must stop waiting instead of holding its
-    /// transport until the KV timeout expires.
-    #[tokio::test]
-    async fn a_superseded_run_stops_waiting_for_a_checkpoint() {
-        let superseded = CancellationToken::new();
-        let (_sender, receiver) = oneshot::channel::<std::result::Result<(), String>>();
-        let waiting = tokio::spawn({
-            let superseded = superseded.clone();
-            async move { await_checkpoint(&superseded, receiver).await }
-        });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        superseded.cancel();
-        let result = tokio::time::timeout(Duration::from_secs(1), waiting)
-            .await
-            .expect("a superseded run must not keep waiting")
-            .unwrap();
-        assert!(matches!(result, Err(Error::Cancelled)));
-    }
-
-    #[tokio::test]
-    async fn a_live_run_still_receives_the_checkpoint_result() {
-        let superseded = CancellationToken::new();
-        let (sender, receiver) = oneshot::channel::<std::result::Result<u32, String>>();
-        let waiting = tokio::spawn({
-            let superseded = superseded.clone();
-            async move { await_checkpoint(&superseded, receiver).await }
-        });
-        sender.send(Ok(7)).unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(1), waiting)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(result, Ok(7));
     }
 }

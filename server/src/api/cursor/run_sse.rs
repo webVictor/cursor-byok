@@ -5,13 +5,14 @@ use axum::{
 };
 use bytes::Bytes;
 use std::convert::Infallible;
+use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 
 use crate::{
     cursor::{
         protocol::connect::{self, END_STREAM_FLAG},
         services::observability::CursorTraceRecorder,
-        transport::{OutputSubscription, TransportHandle, TransportRegistry},
+        transport::{TransportHandle, TransportRegistry},
     },
     Result,
 };
@@ -40,7 +41,7 @@ pub async fn stream(registry: &TransportRegistry, request_id: &str) -> Result<Re
 }
 
 fn local_body_stream(
-    mut receiver: OutputSubscription,
+    mut receiver: mpsc::UnboundedReceiver<Bytes>,
     handle: TransportHandle,
     trace: Option<CursorTraceRecorder>,
 ) -> impl tokio_stream::Stream<Item = std::result::Result<Bytes, Infallible>> {
@@ -160,32 +161,56 @@ pub async fn upstream(
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
+enum TraceStreamEvent {
+    Chunk(Bytes),
+    Finish(Option<String>),
+}
+
 struct TraceStreamSink {
-    trace: Option<CursorTraceRecorder>,
-    source: &'static str,
+    sender: Option<mpsc::UnboundedSender<TraceStreamEvent>>,
 }
 
 impl TraceStreamSink {
     fn new(trace: Option<CursorTraceRecorder>, source: &'static str) -> Self {
-        Self { trace, source }
+        let Some(trace) = trace else {
+            return Self { sender: None };
+        };
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(event) = receiver.recv().await {
+                match event {
+                    TraceStreamEvent::Chunk(chunk) => {
+                        trace.response_chunk(source, chunk);
+                    }
+                    TraceStreamEvent::Finish(error) => {
+                        trace.finish(error.as_deref());
+                        return;
+                    }
+                }
+            }
+            trace.finish(None);
+        });
+        Self {
+            sender: Some(sender),
+        }
     }
 
     fn chunk(&self, chunk: &Bytes) {
-        if let Some(trace) = &self.trace {
-            trace.response_chunk(self.source, chunk.clone());
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(TraceStreamEvent::Chunk(chunk.clone()));
         }
     }
 
     fn finish(&mut self, error: Option<String>) {
-        if let Some(trace) = self.trace.take() {
-            trace.finish(error.as_deref());
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(TraceStreamEvent::Finish(error));
         }
     }
 }
 
 impl Drop for TraceStreamSink {
     fn drop(&mut self) {
-        if self.trace.is_some() {
+        if self.sender.is_some() {
             self.finish(Some(
                 "response stream dropped before completion".to_string(),
             ));

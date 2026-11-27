@@ -4,11 +4,9 @@ import { PageContent } from "../../shell/layout/PageContent";
 import { LegacyModelImport } from "../models/LegacyModelImport";
 import { MigrationSettingsCard } from "./MigrationSettingsCard";
 import { AppLifecycleSettingsCard } from "./AppLifecycleSettingsCard";
-import { BrowserDevToolsCard } from "./BrowserDevToolsCard";
-import { RemoteControlCard } from "./RemoteControlCard";
-import { VisionSettingsCard } from "./VisionSettingsCard";
 import { CommitSettingsCard } from "./CommitSettingsCard";
 import { ExternalApiSettingsCard } from "./ExternalApiSettingsCard";
+import { PricingSettingsCard } from "./PricingSettingsCard";
 import { ProxySettingsCard } from "./ProxySettingsCard";
 import { TabSettingsCard } from "./TabSettingsCard";
 import { Button } from "../../shared/ui/Button";
@@ -70,7 +68,6 @@ export function SettingsPage() {
   const savePorts = async () => {
     try {
       const next = {
-        ...ports,
         proxy_port: parsePort(proxyPort, t("代理端口")),
         service_port: parsePort(servicePort, t("服务端口")),
       };
@@ -229,13 +226,11 @@ export function SettingsPage() {
           </div>
         </div>
       </TitledCard>
-      <ExternalApiSettingsCard />
+      <ExternalApiSettingsCard servicePort={ports.service_port} />
       <ProxySettingsCard settings={outboundProxy} draft={proxyDraft} editing={editingProxy} saving={savingProxy} onDraftChange={setProxyDraft} onEdit={editProxy} onCancel={cancelProxyEdit} onSave={() => void saveProxy()} />
       <TabSettingsCard settings={tabSettings} draft={tabDraft} editing={editingTab} saving={savingTab} onDraftChange={setTabDraft} onEdit={editTab} onCancel={cancelTabEdit} onSave={() => void saveTab()} />
-      <VisionSettingsCard />
-      <BrowserDevToolsCard />
-      <RemoteControlCard />
       <CommitSettingsCard />
+      <PricingSettingsCard />
       <AppLifecycleSettingsCard />
       <MigrationSettingsCard />
       <LegacyModelImport>{({ busy, previewing, open }) => <TitledCard title={t("导入")}>

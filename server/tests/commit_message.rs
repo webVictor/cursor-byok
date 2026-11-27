@@ -35,14 +35,12 @@ async fn commit_router(
     )
     .unwrap();
     let clients = NetworkClients::new(store.clone());
-    let remote = fixtures::remote(&store);
     let registry = TransportRegistry::new(store, Arc::new(provider), PromptCompiler::new(assets));
-    cursor::router(registry, clients, &remote).unwrap()
+    cursor::router(registry, clients).unwrap()
 }
 
 fn model_input(model_id: &str) -> ModelConfigInput {
     ModelConfigInput {
-        supports_images: true,
         sort_order: 1,
         display_name: "Qwen Flash".into(),
         group_name: None,

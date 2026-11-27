@@ -17,7 +17,6 @@ pub struct CompiledMessages {
     pub event_id: String,
     pub target_run_id: Option<RunId>,
     pub messages: Vec<CanonicalMessage>,
-    pub finished_subagents: Vec<pb::BackgroundTaskCompletion>,
     pub delivery: MessageDelivery,
 }
 
@@ -27,7 +26,6 @@ impl CompiledMessages {
             event_id: event_id.into(),
             target_run_id: None,
             messages: Vec::new(),
-            finished_subagents: Vec::new(),
             delivery: MessageDelivery::Ignore,
         }
     }

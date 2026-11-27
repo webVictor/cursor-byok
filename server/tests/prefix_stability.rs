@@ -140,7 +140,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             .as_path(),
     )
     .unwrap();
-    assert_eq!(assets.mode(Mode::Agent).tools.len(), 20);
+    assert_eq!(assets.mode(Mode::Agent).tools.len(), 21);
     assert_eq!(
         assets
             .mode(Mode::Agent)
@@ -150,7 +150,6 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             .collect::<Vec<_>>(),
         vec![
             "Shell",
-            "SemanticSearch",
             "Grep",
             "Delete",
             "WebSearch",
@@ -169,6 +168,8 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "FetchMcpResource",
             "SwitchMode",
             "CallMcpTool",
+            "SembleSearch",
+            "SembleFindRelated",
         ]
     );
     assert_mode(
@@ -180,7 +181,6 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "Delete",
             "FetchMcpResource",
             "Glob",
-            "SemanticSearch",
             "Grep",
             "Read",
             "ReadLints",
@@ -191,8 +191,10 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "WebFetch",
             "WebSearch",
             "Write",
+            "SembleSearch",
+            "SembleFindRelated",
         ],
-        "14bc3fb74e21d71dba71dc787c5b68cfcfe78cba6278014951cd4190a515a736",
+        "98bb57a9ade7f1a572c5c5fe77a905a129d28ecfd42b8d318250f6486b09e1ec",
     );
     assert_mode(
         &assets,
@@ -200,7 +202,6 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
         &[
             "Shell",
             "Glob",
-            "SemanticSearch",
             "Grep",
             "Read",
             "TodoWrite",
@@ -212,8 +213,10 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "Task",
             "FetchMcpResource",
             "CallMcpTool",
+            "SembleSearch",
+            "SembleFindRelated",
         ],
-        "d7babcde3f5b2964fe4b4cdd71b1f503fcb145432e4bc4a5d807164453642619",
+        "9a7e0f9e0bd8ef0af01032fa311686f72c42ec260e3057f6fae5e68f5ed36fb8",
     );
     assert_mode(
         &assets,
@@ -224,7 +227,6 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "Delete",
             "FetchMcpResource",
             "Glob",
-            "SemanticSearch",
             "Grep",
             "Read",
             "ReadLints",
@@ -235,8 +237,10 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "WebFetch",
             "WebSearch",
             "Write",
+            "SembleSearch",
+            "SembleFindRelated",
         ],
-        "14bc3fb74e21d71dba71dc787c5b68cfcfe78cba6278014951cd4190a515a736",
+        "98bb57a9ade7f1a572c5c5fe77a905a129d28ecfd42b8d318250f6486b09e1ec",
     );
     assert_mode(
         &assets,
@@ -247,7 +251,6 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "Delete",
             "FetchMcpResource",
             "Glob",
-            "SemanticSearch",
             "Grep",
             "Read",
             "ReadLints",
@@ -260,15 +263,16 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "WebSearch",
             "Write",
             "GenerateImage",
+            "SembleSearch",
+            "SembleFindRelated",
         ],
-        "d091d777ec20c7142d1b625a7cdef1ad9b775fe7dec9ecb9aa86812e560bbb23",
+        "976b309dd91e314d4916439ebb9da8995751d011532e39934a1da7593dc78ccb",
     );
     assert_mode(
         &assets,
         Mode::Subagent,
         &[
             "Shell",
-            "SemanticSearch",
             "Grep",
             "Delete",
             "WebSearch",
@@ -286,12 +290,20 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "SwitchMode",
             "UpdateCurrentStep",
             "CallMcpTool",
+            "SembleSearch",
+            "SembleFindRelated",
         ],
-        "40cf1e60a798e8e9bef5ba2ff687848524376eab00ed98b36504adfff1a0af31",
+        "6de1ee86a131ca093c7143f54fffcba2fc14b32ff45fd6f5e0df1347058ad744",
+    );
+    assert_mode(
+        &assets,
+        Mode::Compaction,
+        &[],
+        "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
     );
     assert_eq!(
         schema_digest(&assets.mode(Mode::Agent).tools),
-        "e9bbe1580bed30b1f940ce92d95fc9884199220674efc76ba0f1545801209516"
+        "282a1dff7957090d0a75eac4a46474ac7cffa1b0937bdf97354544e729bb15c2"
     );
     let task = assets
         .mode(Mode::Agent)
@@ -327,6 +339,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
         Mode::Debug,
         Mode::Multitask,
         Mode::Subagent,
+        Mode::Compaction,
     ] {
         assert!(!assets
             .mode(mode)
@@ -468,7 +481,7 @@ fn image_generation_capability_controls_only_the_generate_image_definition() {
 }
 
 #[test]
-fn agent_system_prompt_is_stable_when_the_model_display_name_changes() {
+fn agent_system_prompt_is_static_and_substitutes_the_model_name() {
     let assets = PromptAssets::load(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("prompt/cursor")
@@ -482,15 +495,7 @@ fn agent_system_prompt_is_stable_when_the_model_display_name_changes() {
         .prompt_spec(Mode::Agent, &model, &[], false)
         .unwrap();
     let prompt = &request.instructions;
-    let before_rename = prompt.clone();
-    model.display_name = Some("Renamed UI label".into());
-    let renamed = compiler
-        .prompt_spec(Mode::Agent, &model, &[], false)
-        .unwrap();
-    assert_eq!(
-        renamed.instructions, before_rename,
-        "editing a display label must leave the Claude system prefix unchanged"
-    );
+    assert!(prompt.contains("powered by Test Model"));
     assert!(!prompt.contains("test-model-hash"));
     assert!(!prompt.contains("{{FAKE_MODEL_NAME}}"));
     assert!(!prompt.contains("<user_info>"));
@@ -524,7 +529,6 @@ fn subagent_uses_the_agent_prompt_and_only_the_captured_tool_delta() {
             .collect::<Vec<_>>(),
         vec![
             "Shell",
-            "SemanticSearch",
             "Grep",
             "Delete",
             "WebSearch",
@@ -541,6 +545,8 @@ fn subagent_uses_the_agent_prompt_and_only_the_captured_tool_delta() {
             "SwitchMode",
             "UpdateCurrentStep",
             "CallMcpTool",
+            "SembleSearch",
+            "SembleFindRelated",
         ]
     );
     assert!(!request.tools.iter().any(|tool| tool.name == "Task"));

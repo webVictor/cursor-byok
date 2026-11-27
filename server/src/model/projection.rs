@@ -30,29 +30,14 @@ pub struct ProjectedMessage {
 }
 
 pub fn project_messages(messages: &[CanonicalMessage]) -> Result<Vec<ProjectedMessage>> {
-    Ok(project_messages_with_ends(messages)?
-        .into_iter()
-        .map(|(message, _)| message)
-        .collect())
-}
-
-/// Projects the history and reports, for every projected message, the index in
-/// `messages` just past the canonical messages it was built from.
-///
-/// Import compares a client-provided history against the stored one by what the
-/// provider sees, so it needs to map a matching projected prefix back to a
-/// canonical cut without re-deriving the tool-round grouping.
-pub fn project_messages_with_ends(
-    messages: &[CanonicalMessage],
-) -> Result<Vec<(ProjectedMessage, usize)>> {
     let mut projected = Vec::new();
     let mut index = 0;
     while index < messages.len() {
         if let Some((group, next)) = project_tool_round(messages, index)? {
-            projected.extend(group.into_iter().map(|message| (message, next)));
+            projected.extend(group);
             index = next;
         } else {
-            projected.push((project_message(&messages[index]), index + 1));
+            projected.push(project_message(&messages[index]));
             index += 1;
         }
     }
@@ -116,20 +101,20 @@ fn project_tool_round(
             if !calls.iter().any(|call| call.call_id == result.call_id) {
                 break;
             }
-            if !result_ids.insert(result.call_id.as_str()) {
+            if !result_ids.insert(result.call_id.clone()) {
                 return Err(Error::Protocol(format!(
                     "duplicate tool result call_id: {}",
                     result.call_id
                 )));
             }
-            results.push((&messages[cursor].message_id, result));
+            results.push((messages[cursor].message_id.clone(), result.clone()));
             cursor += 1;
         }
     }
 
     calls.sort_by_key(|call| call.index);
     for call in &calls {
-        if !result_ids.contains(call.call_id.as_str()) {
+        if !result_ids.contains(&call.call_id) {
             return Err(Error::Protocol(format!(
                 "assistant tool call has no result call_id: {}",
                 call.call_id
@@ -152,9 +137,9 @@ fn project_tool_round(
         results
             .into_iter()
             .map(|(message_id, result)| ProjectedMessage {
-                message_id: message_id.clone(),
+                message_id,
                 role: Role::Tool,
-                content: ProjectedContent::ToolResult(normalized_tool_result(result)),
+                content: ProjectedContent::ToolResult(normalized_tool_result(&result)),
             }),
     );
     Ok(Some((output, cursor)))

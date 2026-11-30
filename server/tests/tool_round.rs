@@ -53,6 +53,7 @@ fn exec_context() -> ExecContext {
         admin_command_denylist: Vec::new(),
         allow_subagents: true,
         subagents_disabled: false,
+        subagent_choices: Vec::new(),
         mcp_routes: std::collections::HashMap::new(),
     }
 }

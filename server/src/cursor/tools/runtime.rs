@@ -46,6 +46,9 @@ pub struct ExecContext {
     pub subagent_model: Option<SubagentModel>,
     pub allow_subagents: bool,
     pub subagents_disabled: bool,
+    /// 用户配置的模型。模型看不到 BYOK ID,只能按显示名或模型名指定子代理模型,
+    /// 这里保存可供解析回来的候选。
+    pub subagent_choices: Vec<SubagentChoice>,
     pub terminals_folder: String,
     pub admin_command_denylist: Vec<String>,
     pub mcp_routes: HashMap<(String, String), McpRoute>,
@@ -63,6 +66,15 @@ pub struct McpRoute {
 pub enum SubagentModel {
     Model(String),
     Disabled,
+}
+
+/// 子代理可以请求的一个用户模型。`id` 是子代理 Run 必须携带的 BYOK ID,
+/// `model_id` 和 `display_name` 是模型能从选择器看到、因而可能传给 Task 的名字。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubagentChoice {
+    pub id: String,
+    pub model_id: String,
+    pub display_name: String,
 }
 
 impl ExecContext {
@@ -91,12 +103,14 @@ impl ExecContext {
         let model = match &self.subagent_model {
             Some(SubagentModel::Model(model)) => model.clone(),
             Some(SubagentModel::Disabled) => unreachable!("disabled Task returned above"),
-            None => arguments
+            None => match arguments
                 .get("model")
                 .and_then(serde_json::Value::as_str)
                 .filter(|model| *model != "inherit")
-                .unwrap_or(&self.default_subagent_model)
-                .to_string(),
+            {
+                Some(requested) => self.resolve_subagent_model(subagent_type, requested)?,
+                None => self.default_subagent_model.clone(),
+            },
         };
         if model.is_empty() {
             return Err(Error::Protocol(format!(
@@ -110,6 +124,45 @@ impl ExecContext {
             .expect("Task arguments were validated")
             .insert("model".into(), serde_json::Value::String(model));
         Ok(prepared)
+    }
+
+    /// 把模型传入的名字解析回 BYOK ID。未知名字原样透传,让 Cursor 官方模型
+    /// slug 仍然可以走上游;重名则报错,避免选错模型。
+    fn resolve_subagent_model(&self, subagent_type: &str, requested: &str) -> Result<String> {
+        if let Some(exact) = self
+            .subagent_choices
+            .iter()
+            .find(|choice| choice.id == requested)
+        {
+            return Ok(exact.id.clone());
+        }
+        let matches = self
+            .subagent_choices
+            .iter()
+            .filter(|choice| {
+                choice.display_name.eq_ignore_ascii_case(requested)
+                    || choice.model_id.eq_ignore_ascii_case(requested)
+                    || choice
+                        .model_id
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|tail| tail.eq_ignore_ascii_case(requested))
+            })
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [] => Ok(requested.to_string()),
+            [choice] => Ok(choice.id.clone()),
+            choices => {
+                let candidates = choices
+                    .iter()
+                    .map(|choice| format!("{} ({})", choice.display_name, choice.model_id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(Error::Protocol(format!(
+                    "Task subagent model {requested} for {subagent_type} matches several configured models: {candidates}. Retry with an exact model id."
+                )))
+            }
+        }
     }
 }
 
@@ -364,4 +417,114 @@ pub(crate) fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod subagent_model_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn choice(id: &str, model_id: &str, display_name: &str) -> SubagentChoice {
+        SubagentChoice {
+            id: id.into(),
+            model_id: model_id.into(),
+            display_name: display_name.into(),
+        }
+    }
+
+    fn context() -> ExecContext {
+        ExecContext {
+            default_subagent_model: "byok-default".into(),
+            subagent_choices: vec![
+                choice(
+                    "byok-codex",
+                    "codex/gpt-6.2-sol",
+                    "GPT 6.2 Sol",
+                ),
+                choice(
+                    "byok-moyuu",
+                    "moyuu-ultrafast/gpt-6.2-sol",
+                    "GPT 6.2 Sol Ultrafast",
+                ),
+                choice("byok-opus", "opus-5-5", "My Opus"),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn task_call(model: &str) -> ToolCall {
+        ToolCall {
+            index: 0,
+            call_id: "call-task".into(),
+            model_call_id: "model:0".into(),
+            name: "Task".into(),
+            arguments_text: "{}".into(),
+            arguments: json!({
+                "description": "Explore",
+                "prompt": "Look around",
+                "subagent_type": "generalPurpose",
+                "model": model,
+            }),
+            argument_error: None,
+        }
+    }
+
+    fn prepared_model(prepared: &ToolCall) -> &str {
+        prepared.arguments["model"]
+            .as_str()
+            .expect("prepared Task keeps a model argument")
+    }
+
+    #[test]
+    fn display_name_and_model_id_resolve_to_byok_id() {
+        assert_eq!(
+            prepared_model(&context().prepare_call(&task_call("My Opus")).unwrap()),
+            "byok-opus"
+        );
+        assert_eq!(
+            prepared_model(
+                &context()
+                    .prepare_call(&task_call("moyuu-ultrafast/gpt-6.2-sol"))
+                    .unwrap()
+            ),
+            "byok-moyuu"
+        );
+        assert_eq!(
+            prepared_model(&context().prepare_call(&task_call("my opus")).unwrap()),
+            "byok-opus"
+        );
+    }
+
+    #[test]
+    fn ambiguous_tail_name_lists_candidates() {
+        let error = context()
+            .prepare_call(&task_call("gpt-6.2-sol"))
+            .expect_err("a tail shared by two models cannot pick one silently");
+        let Error::Protocol(message) = error else {
+            panic!("an ambiguous name must fail as a tool validation error")
+        };
+        assert!(message.contains("GPT 6.2 Sol (codex/gpt-6.2-sol)"));
+        assert!(message.contains("GPT 6.2 Sol Ultrafast (moyuu-ultrafast/gpt-6.2-sol)"));
+    }
+
+    #[test]
+    fn exact_id_unknown_name_and_inherit_keep_their_behavior() {
+        assert_eq!(
+            prepared_model(&context().prepare_call(&task_call("byok-codex")).unwrap()),
+            "byok-codex"
+        );
+        assert_eq!(
+            prepared_model(
+                &context()
+                    .prepare_call(&task_call("claude-opus-5-thinking-high"))
+                    .unwrap()
+            ),
+            "claude-opus-5-thinking-high"
+        );
+        assert_eq!(
+            prepared_model(&context().prepare_call(&task_call("inherit")).unwrap()),
+            "byok-default"
+        );
+    }
 }

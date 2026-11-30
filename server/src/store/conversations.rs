@@ -39,11 +39,19 @@ impl Store {
         .execute(&mut *tx)
         .await?;
 
+        // Join the checkpoint table so a head left dangling by an older prune
+        // (or an interrupted import) heals here: fetch_optional returns None
+        // and a fresh root checkpoint is built below. Without the join, a
+        // stale id would be returned and the following input anchor would
+        // fail with a foreign key error.
         let current: Option<i64> = sqlx::query_scalar(
-            "SELECT current_checkpoint_id FROM conversations WHERE conversation_id = ?",
+            "SELECT c.current_checkpoint_id
+             FROM conversations c
+             JOIN conversation_checkpoints ck ON ck.checkpoint_id = c.current_checkpoint_id
+             WHERE c.conversation_id = ?",
         )
         .bind(conversation_id.as_str())
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
         if let Some(current) = current {
             return Ok(CheckpointId(current));
@@ -61,9 +69,12 @@ impl Store {
         .execute(&mut *tx)
         .await?
         .last_insert_rowid();
+        // Unconditional update: a dangling head must be replaced, not just a
+        // NULL one. The join above guarantees we only reach here when the
+        // stored head is absent or invalid.
         sqlx::query(
             "UPDATE conversations SET current_checkpoint_id = ?, updated_at_ms = ?
-             WHERE conversation_id = ? AND current_checkpoint_id IS NULL",
+             WHERE conversation_id = ?",
         )
         .bind(root)
         .bind(now_ms())

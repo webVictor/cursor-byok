@@ -32,12 +32,11 @@ impl App {
     pub async fn new(mut config: Config) -> Result<Self> {
         let store = Store::connect(&config.database_url).await?;
         // Best-effort maintenance: dead checkpoint lineages and aged wire blobs
-        // are what make the database grow without bound. Startup alone is not
-        // enough — the desktop app stays resident in the tray for weeks — so a
-        // background task repeats it.
-        if let Err(error) = store.prune_dead_lineages().await {
-            tracing::warn!(%error, "startup lineage prune skipped");
-        }
+        // are what make the database grow without bound. The desktop app stays
+        // resident in the tray for weeks, so a background task both does the
+        // first pass and repeats it hourly. It deliberately starts off the
+        // startup path: a prune that triggers VACUUM on a large database would
+        // otherwise block the listeners from coming up.
         store.spawn_periodic_prune();
         if config.use_persisted_ports {
             config

@@ -11,7 +11,7 @@ use crate::{
         protocol::proto::agent::v1 as pb,
         services::blob_sync::BlobSynchronizer,
         services::context_sync::RequestContextSynchronizer,
-        tools::runtime::{ExecContext, SubagentModel},
+        tools::runtime::{ExecContext, SubagentChoice, SubagentModel},
     },
     model::{
         CanonicalMessage, ContentPart, ConversationId, MessageContent, Origin, PreparedRun,
@@ -32,6 +32,7 @@ struct ActionProjection {
     starts_turn: bool,
     compacting: bool,
     background_completion: bool,
+    finished_subagents: Vec<pb::BackgroundTaskCompletion>,
 }
 
 pub struct CursorRunContext {
@@ -43,6 +44,7 @@ pub struct CursorRunContext {
     pub checkpoint_prompt: PromptSpec,
     pub compacting: bool,
     pub background_completion: bool,
+    pub finished_subagents: Vec<pb::BackgroundTaskCompletion>,
 }
 
 pub(crate) struct PrepareDependencies<'a> {
@@ -51,6 +53,7 @@ pub(crate) struct PrepareDependencies<'a> {
     pub checkpoint: &'a CheckpointBuilder,
     pub blob_sync: &'a BlobSynchronizer,
     pub context_sync: &'a RequestContextSynchronizer,
+    pub plugins: Option<&'a crate::plugin::PluginRegistry>,
     pub local_rules_dir: Option<&'a std::path::Path>,
 }
 
@@ -65,6 +68,7 @@ pub(crate) async fn prepare(
         checkpoint,
         blob_sync,
         context_sync,
+        plugins,
         local_rules_dir,
     } = dependencies;
     checkpoint
@@ -119,7 +123,7 @@ pub(crate) async fn prepare(
         let encoded = serde_json::to_vec(&summary)?;
         trace.artifact("history_projection", "byok_server", &encoded, summary);
     }
-    let mut request_context = context::hydrate(request, context_sync).await?;
+    let mut request_context = context::hydrate(request, blob_sync, context_sync).await?;
     if let Some(rules_dir) = local_rules_dir {
         context::merge_local_rules(&mut request_context, rules_dir);
     }
@@ -133,6 +137,7 @@ pub(crate) async fn prepare(
         starts_turn,
         compacting,
         background_completion,
+        finished_subagents,
     } = action(request)?;
     let checkpoint_mode = if request.subagent_type_name.is_some() {
         Mode::Subagent
@@ -185,13 +190,24 @@ pub(crate) async fn prepare(
         }
         None => proposed_base_checkpoint_id,
     };
+    // Subagent runs have no wire checkpoint but still have a stored history.
+    // Diff the context against it, otherwise each turn re-appends MCP
+    // directories the model has already seen, bloating the prompt and
+    // invalidating the cached prefix.
+    let stored_context_history;
+    let context_history = if base_messages.is_none()
+        && !compacting
+        && !background_completion
+        && (input_id.is_some() || event_id.is_some())
+    {
+        stored_context_history = store.load_checkpoint_messages(base_checkpoint_id).await?;
+        stored_context_history.as_slice()
+    } else {
+        base_messages.as_deref().unwrap_or_default()
+    };
     let mut projected_user_context = if input_id.is_some() && !compacting && !background_completion
     {
-        break_messages::compile_request_context(
-            "identity",
-            &request_context,
-            base_messages.as_deref().unwrap_or_default(),
-        )?
+        break_messages::compile_request_context("identity", &request_context, context_history)?
     } else {
         None
     };
@@ -231,11 +247,9 @@ pub(crate) async fn prepare(
                     message.message_id = message_id;
                     message
                 }),
-                None => break_messages::compile_request_context(
-                    event_id,
-                    &request_context,
-                    base_messages.as_deref().unwrap_or_default(),
-                )?,
+                None => {
+                    break_messages::compile_request_context(event_id, &request_context, context_history)?
+                }
             }
         }
         _ => None,
@@ -327,6 +341,7 @@ pub(crate) async fn prepare(
         &model.model_id,
         subagents_disabled,
         &subagent_model_overrides,
+        &subagent_choices(store, plugins).await?,
     );
     Ok((
         PreparedRun {
@@ -352,6 +367,7 @@ pub(crate) async fn prepare(
             checkpoint_prompt,
             compacting,
             background_completion,
+            finished_subagents,
         },
     ))
 }
@@ -419,6 +435,7 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
             starts_turn: false,
             compacting: false,
             background_completion: false,
+            finished_subagents: Vec::new(),
         });
     };
     match action {
@@ -446,6 +463,7 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
                     starts_turn: false,
                     compacting: true,
                     background_completion: false,
+            finished_subagents: Vec::new(),
                 });
             }
             let mut context = action
@@ -471,6 +489,7 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
                 starts_turn: true,
                 compacting: false,
                 background_completion: false,
+            finished_subagents: Vec::new(),
             })
         }
         pb::conversation_action::Action::BackgroundTaskCompletionAction(action) => {
@@ -485,6 +504,7 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
                 starts_turn: true,
                 compacting: false,
                 background_completion: true,
+                finished_subagents: projection.finished_subagents,
             })
         }
         pb::conversation_action::Action::ExecutePlanAction(action) => execute_plan(action),
@@ -497,6 +517,7 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
             starts_turn: false,
             compacting: true,
             background_completion: false,
+            finished_subagents: Vec::new(),
         }),
         _ => Ok(ActionProjection {
             mode,
@@ -507,6 +528,7 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
             starts_turn: false,
             compacting: false,
             background_completion: false,
+            finished_subagents: Vec::new(),
         }),
     }
 }
@@ -556,6 +578,7 @@ fn execute_plan(action: &pb::ExecutePlanAction) -> Result<ActionProjection> {
         starts_turn: true,
         compacting: false,
         background_completion: false,
+        finished_subagents: Vec::new(),
     })
 }
 
@@ -585,6 +608,7 @@ fn exec_context(
         crate::model::SubagentKind,
         crate::model::SubagentModelOverride,
     )],
+    subagent_choices: &[SubagentChoice],
 ) -> ExecContext {
     let subagent_model = overrides.first().map(|(_, value)| match value {
         crate::model::SubagentModelOverride::Explicit(model) => {
@@ -603,6 +627,7 @@ fn exec_context(
         subagent_model,
         allow_subagents: request.subagent_type_name.is_none() && !subagents_disabled,
         subagents_disabled,
+        subagent_choices: subagent_choices.to_vec(),
         terminals_folder: request_context
             .env
             .as_ref()
@@ -611,4 +636,36 @@ fn exec_context(
         admin_command_denylist: request_context.admin_command_denylist.clone(),
         mcp_routes: context::meta_mcp_routes(request_context),
     }
+}
+
+/// Task 的 `model` 参数可能解析到的全部用户模型:store 中的配置模型加上插件模型。
+/// 模型看不到 BYOK ID,只能按显示名或模型名指定,解析时再回到这里的 `id`。
+async fn subagent_choices(
+    store: &Store,
+    plugins: Option<&crate::plugin::PluginRegistry>,
+) -> Result<Vec<SubagentChoice>> {
+    let mut choices = store
+        .models()
+        .await?
+        .into_iter()
+        .map(|model| SubagentChoice {
+            id: model.model_hash,
+            model_id: model.model_id,
+            display_name: model.display_name,
+        })
+        .collect::<Vec<_>>();
+    if let Some(plugins) = plugins {
+        choices.extend(
+            plugins
+                .configured_models()
+                .await
+                .into_iter()
+                .map(|model| SubagentChoice {
+                    id: model.id,
+                    model_id: model.model_id,
+                    display_name: model.display_name,
+                }),
+        );
+    }
+    Ok(choices)
 }

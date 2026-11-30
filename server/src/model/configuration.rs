@@ -199,7 +199,12 @@ impl ModelConfig {
         if model.context_window_tokens.is_none() {
             model.context_window_tokens = self.context_window_tokens;
         }
-        if model.reasoning.effort.is_none() {
+        // An effort belongs to thinking calls only. Internal calls such as
+        // vision descriptions and compaction explicitly disable reasoning;
+        // filling their effort from the model default would make a mechanical
+        // subcall think, and image-plus-thinking requests are rejected or
+        // truncated by several upstreams.
+        if model.reasoning.enabled && model.reasoning.effort.is_none() {
             model.reasoning.effort = match self.model_type {
                 ModelType::OpenAi => self.reasoning_effort.clone(),
                 ModelType::Anthropic => self.anthropic_thinking_effort.clone(),

@@ -5,8 +5,11 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::{
-    cursor::{prompting::PromptCompiler, transport::TransportHandle},
+    cursor::{
+        checkpoint::SubagentCompletions, prompting::PromptCompiler, transport::TransportHandle,
+    },
     model::{ConversationId, RunId},
+    plugin::PluginRegistry,
     provider::Provider,
     run::{CommandResult, RunHandle},
     search::WebCache,
@@ -26,6 +29,7 @@ pub(crate) struct ConversationDependencies {
     pub provider: Arc<dyn Provider>,
     pub compiler: PromptCompiler,
     pub web_cache: WebCache,
+    pub plugins: Option<PluginRegistry>,
     /// 本地 rules 服务的 md 存储目录;编译请求上下文时合并其中的规则。
     pub local_rules_dir: Option<std::path::PathBuf>,
 }
@@ -41,6 +45,7 @@ struct RegistryInner {
 struct ActiveRun {
     run_id: RunId,
     handle: RunHandle,
+    subagent_completions: SubagentCompletions,
 }
 
 impl ConversationRegistry {
@@ -50,6 +55,7 @@ impl ConversationRegistry {
         compiler: PromptCompiler,
         web_cache: WebCache,
         local_rules_dir: Option<std::path::PathBuf>,
+        plugins: Option<PluginRegistry>,
     ) -> Self {
         Self {
             inner: Arc::new(RegistryInner {
@@ -61,6 +67,7 @@ impl ConversationRegistry {
                     provider,
                     compiler,
                     web_cache,
+                    plugins,
                     local_rules_dir,
                 },
             }),
@@ -84,12 +91,14 @@ impl ConversationRegistry {
         conversation_id: ConversationId,
         run_id: RunId,
         handle: RunHandle,
+        subagent_completions: SubagentCompletions,
     ) {
         let previous = self.inner.current.lock().await.insert(
             conversation_id,
             ActiveRun {
                 run_id: run_id.clone(),
                 handle,
+                subagent_completions,
             },
         );
         if let Some(previous) = previous.filter(|previous| previous.run_id != run_id) {
@@ -130,6 +139,11 @@ impl ConversationRegistry {
             return CommandResult::StaleTarget;
         }
         let pending = compiled.clone();
+        // Recorded before insertion: the Run may build the checkpoint that
+        // commits these messages before this call returns.
+        active
+            .subagent_completions
+            .extend(compiled.finished_subagents);
         let result = match compiled.delivery {
             MessageDelivery::Ignore => CommandResult::Applied,
             MessageDelivery::InsertMessages => {

@@ -9,8 +9,8 @@ use serde_json::Value;
 
 use crate::{
     cursor::{
-        protocol::proto::agent::v1 as pb, services::context_sync::RequestContextSynchronizer,
-        tools::runtime::McpRoute,
+        protocol::proto::agent::v1 as pb, services::blob_sync::BlobSynchronizer,
+        services::context_sync::RequestContextSynchronizer, tools::runtime::McpRoute,
     },
     model::{normalize_tool_name, ToolDefinition},
     store::BlobId,
@@ -19,6 +19,7 @@ use crate::{
 
 pub async fn hydrate(
     request: &pb::AgentRunRequest,
+    blobs: &BlobSynchronizer,
     context_sync: &RequestContextSynchronizer,
 ) -> Result<pb::RequestContext> {
     let mut context = request_context(request).cloned().unwrap_or_default();
@@ -35,67 +36,98 @@ pub async fn hydrate(
         return Ok(context);
     };
 
-    if let Some(current) = context_sync
-        .refresh_if_missing(
-            parts,
-            request.conversation_id.as_deref().unwrap_or_default(),
-        )
-        .await?
-    {
-        context.rules = current.rules;
-        context.non_file_rules = current.non_file_rules;
-        context.cloud_rule = current.cloud_rule;
-        context.agent_skills = current.agent_skills;
-        context.skill_options = current.skill_options;
-        context.custom_subagents = current.custom_subagents;
-        context.tools = current.tools;
-        context.mcp_instructions = current.mcp_instructions;
-        context.mcp_file_system_options = current.mcp_file_system_options;
-        context.mcp_meta_tool_options = current.mcp_meta_tool_options;
-        return Ok(context);
+    // Cursor stages these parts in its client Blob store. Reading them by Blob
+    // ID avoids a second round trip where Cursor rebuilds the whole context,
+    // a request that can be left unanswered. Keep the rebuild path only as a
+    // fallback for clients that did not stage the parts.
+    let references = [
+        ("rules", &parts.rules_blob_id, parts.rules_byte_length),
+        ("skills", &parts.skills_blob_id, parts.skills_byte_length),
+        (
+            "subagents",
+            &parts.subagents_blob_id,
+            parts.subagents_byte_length,
+        ),
+        ("MCP", &parts.mcps_blob_id, parts.mcps_byte_length),
+    ];
+    let mut staged = Vec::with_capacity(references.len());
+    let mut missing = false;
+    for (name, raw_id, expected_length) in references {
+        if raw_id.is_empty() {
+            if expected_length != 0 {
+                return Err(Error::Protocol(format!(
+                    "{name} context has a byte length but no BlobID"
+                )));
+            }
+            staged.push(None);
+            continue;
+        }
+        let id = BlobId::from_bytes(raw_id)?;
+        let data = match blobs.get(&id).await {
+            Ok(Some(data)) => Some(data),
+            Ok(None) => {
+                tracing::warn!(blob_id = %id.to_base64(), name, "staged context Blob not found");
+                context_sync.get(&id).await?
+            }
+            Err(error) => {
+                tracing::warn!(%error, blob_id = %id.to_base64(), name, "cannot read staged context Blob");
+                context_sync.get(&id).await?
+            }
+        };
+        missing |= data.is_none();
+        staged.push(data);
+    }
+    if missing {
+        if let Some(current) = context_sync
+            .refresh_if_missing(
+                parts,
+                request.conversation_id.as_deref().unwrap_or_default(),
+            )
+            .await?
+        {
+            context.rules = current.rules;
+            context.non_file_rules = current.non_file_rules;
+            context.cloud_rule = current.cloud_rule;
+            context.agent_skills = current.agent_skills;
+            context.skill_options = current.skill_options;
+            context.custom_subagents = current.custom_subagents;
+            context.tools = current.tools;
+            context.mcp_instructions = current.mcp_instructions;
+            context.mcp_file_system_options = current.mcp_file_system_options;
+            context.mcp_meta_tool_options = current.mcp_meta_tool_options;
+            return Ok(context);
+        }
     }
 
     if let Some(part) = decode_part::<pb::RequestContextRulesPart>(
         "rules",
-        &parts.rules_blob_id,
+        staged[0].as_deref(),
         parts.rules_byte_length,
-        context_sync,
-    )
-    .await?
-    {
+    )? {
         context.rules = part.rules;
         context.non_file_rules = part.non_file_rules;
         context.cloud_rule = part.cloud_rule;
     }
     if let Some(part) = decode_part::<pb::RequestContextSkillsPart>(
         "skills",
-        &parts.skills_blob_id,
+        staged[1].as_deref(),
         parts.skills_byte_length,
-        context_sync,
-    )
-    .await?
-    {
+    )? {
         context.agent_skills = part.agent_skills;
         context.skill_options = part.skill_options;
     }
     if let Some(part) = decode_part::<pb::RequestContextSubagentsPart>(
         "subagents",
-        &parts.subagents_blob_id,
+        staged[2].as_deref(),
         parts.subagents_byte_length,
-        context_sync,
-    )
-    .await?
-    {
+    )? {
         context.custom_subagents = part.custom_subagents;
     }
     if let Some(part) = decode_part::<pb::RequestContextMcpsPart>(
         "MCP",
-        &parts.mcps_blob_id,
+        staged[3].as_deref(),
         parts.mcps_byte_length,
-        context_sync,
-    )
-    .await?
-    {
+    )? {
         context.tools = part.tools;
         context.mcp_instructions = part.mcp_instructions;
         context.mcp_file_system_options = part.mcp_file_system_options;
@@ -114,34 +146,21 @@ fn is_background_completion(request: &pb::AgentRunRequest) -> bool {
     )
 }
 
-async fn decode_part<T: Message + Default>(
+fn decode_part<T: Message + Default>(
     name: &str,
-    raw_id: &[u8],
+    data: Option<&[u8]>,
     expected_length: u32,
-    context_sync: &RequestContextSynchronizer,
 ) -> Result<Option<T>> {
-    if raw_id.is_empty() {
-        if expected_length != 0 {
-            return Err(Error::Protocol(format!(
-                "{name} context has a byte length but no BlobID"
-            )));
-        }
+    let Some(data) = data else {
         return Ok(None);
-    }
-    let id = BlobId::from_bytes(raw_id)?;
-    let data = context_sync.get(&id).await?.ok_or_else(|| {
-        Error::Protocol(format!(
-            "{name} context Blob is missing: {}",
-            id.to_base64()
-        ))
-    })?;
+    };
     if data.len() != expected_length as usize {
         return Err(Error::Protocol(format!(
             "{name} context Blob length mismatch: expected {expected_length}, got {}",
             data.len()
         )));
     }
-    T::decode(data.as_slice())
+    T::decode(data)
         .map(Some)
         .map_err(|error| Error::Protocol(format!("invalid {name} context Blob: {error}")))
 }

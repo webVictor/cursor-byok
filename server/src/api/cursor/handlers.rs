@@ -195,7 +195,20 @@ async fn run_sse_handler(
 ) -> Result<Response<Body>> {
     let (parts, body) = buffered(request).await?;
     let request: agent::BidiRequestId = connect::decode_unary(&body)?;
-    let route = registry.wait_route(&request.request_id).await;
+    // Cursor 3.32 的握手行为可能变化:没有首个 BidiAppend 时不能再无限等待,
+    // 否则 RunSSE 会一直挂住。超时后明确返回 504,让客户端重试或恢复会话。
+    let Ok(route) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        registry.wait_route(&request.request_id),
+    )
+    .await
+    else {
+        let mut response = Response::new(Body::from(
+            "Cursor RunSSE did not receive its first BidiAppend. Retry or resume the conversation.",
+        ));
+        *response.status_mut() = StatusCode::GATEWAY_TIMEOUT;
+        return Ok(response);
+    };
     let trace = registry.trace(&request.request_id);
     trace.resume();
     trace.request(
@@ -412,4 +425,66 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>
         .map(|value| value.to_str())
         .transpose()
         .map_err(|error| crate::Error::Protocol(format!("invalid {name} header: {error}")))
+}
+
+#[cfg(test)]
+mod run_sse_tests {
+    use super::*;
+    use crate::{
+        model::ModelInvocation,
+        provider::{Provider, ProviderStream},
+    };
+    use prost::Message;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+    use tower::ServiceExt;
+
+    struct NoProvider;
+    impl Provider for NoProvider {
+        fn stream(&self, _: ModelInvocation, _: CancellationToken) -> ProviderStream {
+            panic!("an unavailable model must not start inference")
+        }
+    }
+
+    #[tokio::test]
+    async fn run_sse_without_first_append_returns_gateway_timeout() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::connect(&format!(
+            "sqlite://{}",
+            temp.path().join("state.db").display()
+        ))
+        .await
+        .unwrap();
+        let registry = TransportRegistry::new(
+            store.clone(),
+            Arc::new(NoProvider),
+            crate::cursor::prompting::PromptCompiler::new(
+                crate::cursor::prompting::PromptAssets::embedded().unwrap(),
+            ),
+        );
+        let proxy = CursorProxy::testing(
+            crate::network::NetworkClients::new(store),
+            "http://127.0.0.1:1".into(),
+        );
+        let app = router_with_proxy(
+            registry,
+            proxy,
+            knowledge::KnowledgeService::with_root(temp.path().join("rules")).unwrap(),
+        );
+        let frame = agent::BidiRequestId {
+            request_id: "first-append-did-not-arrive".into(),
+        };
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            app.oneshot(
+                Request::post("/agent.v1.AgentService/RunSSE")
+                    .body(Body::from(frame.encode_to_vec()))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("RunSSE cannot wait forever")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    }
 }

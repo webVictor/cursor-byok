@@ -67,5 +67,11 @@ flate2 = "1"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Reads the live system proxy entries that hyper-util freezes into reqwest clients,
+# so cached clients can be rebuilt when Clash (or another proxy) is toggled.
+system-configuration = "0.7"
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-registry = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Registry"] }

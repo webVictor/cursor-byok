@@ -20,8 +20,8 @@ use crate::{
 
 type BlobSetSender = oneshot::Sender<Result<()>>;
 
-const SET_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const GET_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const SET_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+const GET_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Clone)]
 pub struct BlobSynchronizer {
@@ -318,11 +318,11 @@ mod tests {
 
     #[test]
     fn set_timeout_allows_slow_cursor_acknowledgements() {
-        assert_eq!(SET_TIMEOUT, Duration::from_secs(30 * 60));
+        assert_eq!(SET_TIMEOUT, Duration::from_secs(2 * 60));
     }
 
     #[test]
     fn get_timeout_allows_slow_cursor_responses() {
-        assert_eq!(GET_TIMEOUT, Duration::from_secs(10 * 60));
+        assert_eq!(GET_TIMEOUT, Duration::from_secs(2 * 60));
     }
 }

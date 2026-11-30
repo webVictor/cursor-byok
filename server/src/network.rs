@@ -30,6 +30,12 @@ const FINGERPRINT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// host so the caller sees an error instead of a hung UI.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Cursor backend requests (commit messages, plugin lists, metadata, ...) must
+/// fail fast when a proxy node stalls: a dead connection used to hang for the
+/// full 30s connect timeout, and the caller surfaced it as `unavailable`.
+/// The proxy layer retries these failures with a short backoff.
+const CURSOR_BACKEND_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[derive(Clone)]
 pub struct NetworkClients {
     store: Store,
@@ -84,6 +90,7 @@ impl NetworkClients {
         let client = client_builder(&self.store)
             .await?
             .redirect(reqwest::redirect::Policy::none())
+            .timeout(CURSOR_BACKEND_TIMEOUT)
             .build()?;
         cache.cursor = Some(client.clone());
         Ok(client)

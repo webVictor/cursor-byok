@@ -455,8 +455,9 @@ mod tests {
             .await
             .unwrap();
 
+            let expected_versions = (1..=ALL_MIGRATIONS.iter().count() as i64).collect::<Vec<_>>();
             assert_eq!(checksum_after, checksum_before);
-            assert_eq!(versions, (1..=10).collect::<Vec<_>>());
+            assert_eq!(versions, expected_versions);
             assert_eq!(checkpoint_table_exists, 1);
             assert_eq!(argument_error_column_exists, 1);
         }

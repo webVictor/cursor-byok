@@ -24,6 +24,7 @@ pub struct RunEngine {
     store: Store,
     provider: Arc<dyn Provider>,
     cursor_reader: Option<crate::cursor::services::describe_image::CursorImageReader>,
+    plugins: Option<crate::plugin::PluginRegistry>,
 }
 
 /// Provider-visible tail appended when the committed history ends with the
@@ -38,6 +39,7 @@ impl RunEngine {
             store,
             provider,
             cursor_reader: None,
+            plugins: None,
         }
     }
 
@@ -46,6 +48,14 @@ impl RunEngine {
         cursor: Option<crate::cursor::services::describe_image::CursorImageReader>,
     ) -> Self {
         self.cursor_reader = cursor;
+        self
+    }
+
+    pub(crate) fn with_plugins(
+        mut self,
+        plugins: Option<crate::plugin::PluginRegistry>,
+    ) -> Self {
+        self.plugins = plugins;
         self
     }
 
@@ -994,7 +1004,7 @@ impl RunEngine {
         let readers = super::vision::ImageReaders {
             store: &self.store,
             provider: &*self.provider,
-            plugins: None,
+            plugins: self.plugins.as_ref(),
             cursor: self.cursor_reader.as_ref(),
         };
         let result = tokio::select! {

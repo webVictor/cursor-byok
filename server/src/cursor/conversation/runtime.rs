@@ -778,7 +778,8 @@ fn spawn_run_request(
             .await;
         let cancellation = run_handle.cancellation();
         let engine = RunEngine::new(dependencies.store.clone(), dependencies.provider.clone())
-            .with_image_reader(handle.image_reader.get().cloned());
+            .with_image_reader(handle.image_reader.get().cloned())
+            .with_plugins(dependencies.plugins.clone());
         let core_run = tokio::spawn(async move { engine.run(prepared, port, cancellation).await });
         let output = ConversationOutput::new(
             handle.clone(),

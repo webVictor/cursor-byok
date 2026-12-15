@@ -15,57 +15,37 @@ type RawModel = {
 };
 
 /**
- * WorkBuddy CN 桌面客户端的完整模型目录。
- * id 为 /v2/chat/completions 接受的值，取自本机 CodeBuddy 客户端实际配置。
- * 网关的 /v1/models 端点并非所有环境都返回完整列表，因此以本表为骨架兜底。
+ * WorkBuddy CN 官方内置模型目录（2026-12-15 / 5.0 版），顺序与客户端模型选择器一致。
+ * id 为 /v2/chat/completions 接受的值；images 按官方文档标注的原生多模态能力设置。
+ * 网关 /v1/models 返回 404，目录不会自动刷新，官方上下线模型时需同步维护本表。
  */
 const FALLBACK_MODELS: RawModel[] = [
+  { id: "hy4", displayName: "Hy4", images: true, description: "最新旗舰模型，Agent 与多模专长" },
   {
-    id: "hy4-preview",
-    displayName: "Hy4",
+    id: "hy4-flash",
+    displayName: "Hy4 flash",
     images: true,
-    description: "腾讯混元 Hy4（限时免费车道，0x 倍率）",
+    description: "更轻量高效的日常主力模型（限时免费车道至 12/31，0.00x 倍率）",
   },
-  { id: "hy3", displayName: "Hy3", images: false, description: "腾讯混元 Hy3" },
-  { id: "hy3-x", displayName: "Hy3", images: false, description: "腾讯混元 Hy3（高速通道）" },
-  { id: "step-5-preview", displayName: "Step-5-Preview", images: false },
-  { id: "space-bunny", displayName: "Space-Bunny", images: false },
+  { id: "step-5", displayName: "Step-5", images: false, description: "阶跃星辰新一代旗舰模型" },
+  { id: "space-bunny", displayName: "Space-Bunny", images: true, description: "推理速度极快，支持原生多模态输入" },
+  { id: "minimax-m4", displayName: "MiniMax-M4", images: false, description: "MiniMax 全新旗舰模型，办公场景王者" },
   {
     id: "deepseek-v4.1-flash",
-    displayName: "DeepSeek-V4.1-Flash",
+    displayName: "Deepseek-V4.1-Flash",
     images: true,
-    description: "夜间折扣 · 0.11x",
+    description: "1M 上下文窗口，原生多模态",
   },
-  {
-    id: "deepseek-v4-pro",
-    displayName: "DeepSeek-V4-Pro",
-    images: false,
-    description: "夜间折扣 · 0.51x",
-  },
-  { id: "glm-5.3", displayName: "GLM-5.3", images: false, description: "订阅优先 · 0.69x" },
-  {
-    id: "glm-5.3-flash",
-    displayName: "GLM-5.3-Flash",
-    images: false,
-    description: "订阅优先 · 0.08x",
-  },
-  { id: "glm-5.2", displayName: "GLM-5.2", images: false, description: "夜间折扣 · 0.79x" },
-  { id: "glm-5.1", displayName: "GLM-5.1", images: false },
-  { id: "kimi-k3-1", displayName: "Kimi-K3", images: false, description: "Kimi K3 · 1.62x" },
-  {
-    id: "kimi-k2.8-preview",
-    displayName: "Kimi-K2.8-Preview",
-    images: false,
-    description: "0.77x",
-  },
-  { id: "minimax-m3", displayName: "MiniMax-M3", images: false },
-  {
-    id: "minimax-m3.1-flash",
-    displayName: "MiniMax-M3.1-Flash",
-    images: false,
-    description: "0.08x",
-  },
-  { id: "mimo-v2.6-pro", displayName: "Xiaomi MiMo-V2.6-Pro", images: false, description: "0.13x" },
+  { id: "deepseek-v4-pro", displayName: "Deepseek-V4-Pro", images: false, description: "DeepSeek 旗舰模型，1M 上下文窗口" },
+  { id: "glm-5.4", displayName: "GLM-5.4", images: true, description: "原生多模态，擅长视觉理解与专业任务" },
+  { id: "glm-5.3", displayName: "GLM-5.3", images: false, description: "旗舰模型，擅长复杂软件工程与长程 Agent" },
+  { id: "glm-5.3-flash", displayName: "GLM-5.3-Flash", images: true, description: "原生多模态，擅长视觉理解与专业任务" },
+  { id: "glm-5.2", displayName: "GLM-5.2", images: false, description: "1M 上下文，擅长长程任务" },
+  { id: "kimi-k3.1-pro", displayName: "Kimi-K3.1-Pro", images: false, description: "Kimi 全新旗舰模型，3 万亿级参数" },
+  { id: "kimi-k3", displayName: "Kimi-K3", images: false, description: "擅长复杂长程自主任务与前端开发" },
+  { id: "kimi-k2.8-preview", displayName: "Kimi-K2.8-Preview", images: false, description: "擅长复杂长程自主任务与科研推理" },
+  { id: "minimax-m3.1-flash", displayName: "MiniMax-M3.1-Flash", images: true, description: "原生多模态，擅长 office / agentic / 编程" },
+  { id: "mimo-v2.6-pro", displayName: "Xiaomi MiMo-V2.6-Pro", images: false, description: "旗舰推理模型，面向专业长程复杂工作流" },
 ];
 
 function toDefinition(model: RawModel): ModelDefinition {

@@ -7,13 +7,14 @@ use crate::{Error, Result};
 
 const NO_PROXY_KEY: &str = "http.noProxy";
 const REMOTE_INFERENCE_ROUTE: &str = "always";
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 7] = [
     "http.proxy",
     "http.proxyKerberosServicePrincipal",
     "http.proxySupport",
     "cursor.general.disableHttp2",
     "http.experimental.systemCertificatesV2",
     "cursorAgentHost.remoteInferenceRoute",
+    "cursor.general.disableHttp1SSE",
 ];
 
 fn path() -> Result<PathBuf> {
@@ -72,6 +73,9 @@ pub fn write_proxy_settings(proxy_url: &str) -> Result<()> {
     // Remote-SSH AgentService must dial through the local Cursor client so the
     // local BYOK proxy and model catalog are visible on the remote window.
     settings.insert(KEYS[5].into(), Value::String(REMOTE_INFERENCE_ROUTE.into()));
+    // Keep both legacy Cursor and Cursor 3.32+ Molten on HTTP/1.1 RunSSE rather
+    // than falling back to HTTP/1.0 RunPoll which bypasses the local server.
+    settings.insert(KEYS[6].into(), Value::Bool(false));
     write(&settings)
 }
 
@@ -95,7 +99,8 @@ pub fn settings_match(proxy_url: &str) -> Result<bool> {
             && settings.get(KEYS[2]) == Some(&Value::String("on".into()))
             && settings.get(KEYS[3]) == Some(&Value::Bool(true))
             && settings.get(KEYS[4]) == Some(&Value::Bool(true))
-            && settings.get(KEYS[5]) == Some(&Value::String(REMOTE_INFERENCE_ROUTE.into())),
+            && settings.get(KEYS[5]) == Some(&Value::String(REMOTE_INFERENCE_ROUTE.into()))
+            && settings.get(KEYS[6]) == Some(&Value::Bool(false)),
     )
 }
 
@@ -104,7 +109,8 @@ pub fn clear_stale_managed_settings() -> Result<()> {
     let managed_signature = settings.get(KEYS[2]) == Some(&Value::String("on".into()))
         && settings.get(KEYS[3]) == Some(&Value::Bool(true))
         && settings.get(KEYS[4]) == Some(&Value::Bool(true))
-        && settings.get(KEYS[5]) == Some(&Value::String(REMOTE_INFERENCE_ROUTE.into()));
+        && settings.get(KEYS[5]) == Some(&Value::String(REMOTE_INFERENCE_ROUTE.into()))
+        && settings.get(KEYS[6]) == Some(&Value::Bool(false));
     let loopback = settings
         .get(KEYS[0])
         .and_then(Value::as_str)

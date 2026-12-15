@@ -3,7 +3,7 @@ use std::{net::SocketAddr, sync::Arc};
 
 use hudsucker::{
     certificate_authority::RcgenAuthority,
-    hyper::{Request, Uri},
+    hyper::{Request, Response, StatusCode, Uri},
     rustls::crypto::aws_lc_rs,
     Body, HttpContext, HttpHandler, Proxy, RequestOrResponse,
 };
@@ -113,8 +113,20 @@ impl HttpHandler for CursorRelay {
         mut request: Request<Body>,
     ) -> RequestOrResponse {
         let original = request.uri().clone();
+        let host = original.host().unwrap_or_default();
+        if is_cursor_host(host) && is_refused_websocket_path(original.path()) {
+            tracing::info!(
+                path = original.path(),
+                "refusing Cursor agent WebSocket upgrade with 426 so client falls back to RunSSE"
+            );
+            let response = Response::builder()
+                .status(StatusCode::UPGRADE_REQUIRED)
+                .body(Body::empty())
+                .expect("static 426 response");
+            return response.into();
+        }
         let locally_routed = should_route_locally(original.path(), *self.tab_mode.read());
-        if is_cursor_host(original.host().unwrap_or_default()) && locally_routed {
+        if is_cursor_host(host) && locally_routed {
             if let Ok(value) = original.to_string().parse() {
                 request.headers_mut().insert(UPSTREAM_URL_HEADER, value);
             }
@@ -191,6 +203,12 @@ fn is_local_path(path: &str) -> bool {
     )
 }
 
+/// Cursor 3.32+ dials these WebSocket endpoints when HTTP/2 is disabled and
+/// immediately falls back to HTTP/1.1 `RunSSE` + `BidiAppend` upon HTTP 426.
+pub(crate) fn is_refused_websocket_path(path: &str) -> bool {
+    matches!(path, "/agent/v1/run" | "/ws-reachability-probe")
+}
+
 fn should_route_locally(path: &str, tab_mode: TabMode) -> bool {
     is_local_path(path) || (is_tab_path(path) && tab_mode != TabMode::Direct)
 }
@@ -217,6 +235,25 @@ mod tests {
             "/auth/stripe_profile",
         ] {
             assert!(is_local_path(path), "{path} must not reach Cursor upstream");
+        }
+    }
+
+    #[test]
+    fn agent_websocket_paths_are_refused_but_run_sse_is_not() {
+        for path in ["/agent/v1/run", "/ws-reachability-probe"] {
+            assert!(
+                is_refused_websocket_path(path),
+                "{path} must be refused with 426 so Cursor falls back to RunSSE"
+            );
+        }
+        for path in [
+            "/agent.v1.AgentService/RunSSE",
+            "/aiserver.v1.BidiService/BidiAppend",
+        ] {
+            assert!(
+                !is_refused_websocket_path(path),
+                "{path} must still be routed to the local BYOK server"
+            );
         }
     }
 }

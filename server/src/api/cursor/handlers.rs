@@ -3,7 +3,7 @@ use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{DefaultBodyLimit, Extension, State},
     http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode},
-    routing::{get, post},
+    routing::{any, get, post},
     Router,
 };
 use tower_http::decompression::RequestDecompressionLayer;
@@ -46,6 +46,8 @@ fn router_with_proxy(
     let free_entitlements = FreeEntitlementCache::default();
     Router::new()
         .route("/__byok-api__/healthz", get(health))
+        .route("/agent/v1/run", any(refuse_agent_websocket))
+        .route("/ws-reachability-probe", any(refuse_agent_websocket))
         .route("/agent.v1.AgentService/RunSSE", post(run_sse_handler))
         .route("/aiserver.v1.BidiService/BidiAppend", post(bidi_handler))
         .route(
@@ -169,6 +171,14 @@ fn router_with_proxy(
 
 async fn health() -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+/// Cursor 3.32+ upgrades HTTP/1.1 Agent runs to `/agent/v1/run` WebSocket and
+/// immediately falls back to `RunSSE` + `BidiAppend` when the upgrade receives
+/// HTTP 426 (`HTTP_UPGRADE_REQUIRED`). Refuse these paths locally so BYOK models
+/// never reach Cursor's official upstream over the WebSocket transport.
+async fn refuse_agent_websocket() -> StatusCode {
+    StatusCode::UPGRADE_REQUIRED
 }
 
 /// `NetworkService/IsConnected` probe. Cursor's always-local extension checks
@@ -486,5 +496,53 @@ mod run_sse_tests {
         .expect("RunSSE cannot wait forever")
         .unwrap();
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn agent_websocket_routes_return_426_without_forwarding_upstream() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::connect(&format!(
+            "sqlite://{}",
+            temp.path().join("state.db").display()
+        ))
+        .await
+        .unwrap();
+        let registry = TransportRegistry::new(
+            store.clone(),
+            Arc::new(NoProvider),
+            crate::cursor::prompting::PromptCompiler::new(
+                crate::cursor::prompting::PromptAssets::embedded().unwrap(),
+            ),
+        );
+        // Upstream points at an unreachable port: a forwarded request could
+        // never answer 426, so a 426 proves the route was handled locally.
+        let proxy = CursorProxy::testing(
+            crate::network::NetworkClients::new(store),
+            "http://127.0.0.1:1".into(),
+        );
+        let app = router_with_proxy(
+            registry,
+            proxy,
+            knowledge::KnowledgeService::with_root(temp.path().join("rules")).unwrap(),
+        );
+
+        for path in ["/agent/v1/run", "/ws-reachability-probe"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(header::CONNECTION, "Upgrade")
+                        .header(header::UPGRADE, "websocket")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UPGRADE_REQUIRED,
+                "{path} must return 426 so Cursor falls back to HTTP/1.1 RunSSE"
+            );
+        }
     }
 }

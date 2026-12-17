@@ -120,6 +120,7 @@ impl Provider for AnthropicProvider {
             let mut thinking_blocks = Vec::new();
             let mut finish = None;
             let mut saw_tool = false;
+            let mut refused = false;
             let mut terminal = false;
             let mut final_usage = None::<Usage>;
             while let Some(event) = tokio::select! {
@@ -208,7 +209,9 @@ impl Provider for AnthropicProvider {
                         if let Some(usage) = value.get("usage") {
                             merge_usage(final_usage.get_or_insert_default(), anthropic_usage(usage));
                         }
-                        finish = match value.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                        let reason = value.pointer("/delta/stop_reason").and_then(Value::as_str);
+                        refused |= reason == Some("refusal");
+                        finish = match reason {
                             Some("tool_use") => Some(FinishReason::ToolUse),
                             Some("max_tokens" | "model_context_window_exceeded") => Some(FinishReason::Length),
                             Some("end_turn" | "stop_sequence" | "pause_turn" | "refusal") => Some(FinishReason::Stop),
@@ -234,13 +237,7 @@ impl Provider for AnthropicProvider {
                         if let Some(usage) = final_usage {
                             yield ModelEvent::Usage(usage);
                         }
-                        let finish = match finish {
-                            Some(FinishReason::Length) => FinishReason::Length,
-                            _ if saw_tool => FinishReason::ToolUse,
-                            Some(finish) => finish,
-                            None => FinishReason::Stop,
-                        };
-                        yield ModelEvent::Done(finish);
+                        yield ModelEvent::Done(final_finish(finish, saw_tool, refused)?);
                     }
                     _ => {}
                 }
@@ -259,19 +256,34 @@ impl Provider for AnthropicProvider {
                 }
                 if let Some(usage) = final_usage { yield ModelEvent::Usage(usage); }
                 terminal = true;
-                let finish = match finish {
-                    Some(FinishReason::Length) => FinishReason::Length,
-                    _ if saw_tool => FinishReason::ToolUse,
-                    Some(finish) => finish,
-                    None => FinishReason::Stop,
-                };
-                yield ModelEvent::Done(finish);
+                yield ModelEvent::Done(final_finish(finish, saw_tool, refused)?);
             }
             if !terminal {
                 Err(Error::Provider("Anthropic stream ended without message_stop".into()))?;
             }
         })
     }
+}
+
+fn final_finish(
+    finish: Option<FinishReason>,
+    saw_tool: bool,
+    refused: bool,
+) -> Result<FinishReason> {
+    if refused {
+        return if saw_tool {
+            Err(Error::ProviderRefusal(
+                "Anthropic refused the tool turn".into(),
+            ))
+        } else {
+            Ok(FinishReason::Stop)
+        };
+    }
+    Ok(match finish {
+        Some(FinishReason::Length) => FinishReason::Length,
+        _ if saw_tool => FinishReason::ToolUse,
+        reason => reason.unwrap_or(FinishReason::Stop),
+    })
 }
 
 fn close_anthropic_block(

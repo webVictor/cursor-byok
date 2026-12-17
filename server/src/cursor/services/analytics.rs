@@ -19,6 +19,10 @@ const LOCAL_RULE: &str = "local_enabled";
 // dialect the local server cannot decode; pinning it off keeps runs on the
 // server-side loop this server implements.
 const LOCAL_LOOP_GATE: &str = "agent_host_local_loop";
+// Cursor's model catalog refresh auto-disables any model (including BYOK
+// models) that has not been used within the backend's hour threshold and adds
+// its ID to `aiSettings.modelOverrideDisabled`, hiding it from the picker.
+const AUTO_DISABLE_UNUSED_MODELS_GATE: &str = "auto_disable_unused_models";
 // Cursor 3.32+ upgrades HTTP/1.1 Agent runs to wss://api2.cursor.sh/agent/v1/run
 // whenever disableHttp2 is on and these gates are enabled, bypassing RunSSE and
 // BidiAppend so BYOK models hit Cursor's official upstream and fail.
@@ -74,6 +78,7 @@ fn patch_upstream(response: proxy::BufferedResponse) -> Result<Response<Body>> {
 fn patch_gates(config: &mut Value) -> Result<()> {
     force_gate(config, AGENT_RETRIES_GATE, true)?;
     force_gate(config, LOCAL_LOOP_GATE, false)?;
+    force_gate(config, AUTO_DISABLE_UNUSED_MODELS_GATE, false)?;
     for name in AGENT_WEBSOCKET_GATES {
         force_gate(config, name, false)?;
     }
@@ -273,6 +278,27 @@ mod tests {
                 config["feature_gates"][&key]["value"],
                 json!(false),
                 "gate must be explicitly false under {hash_used}"
+            );
+        }
+    }
+
+    #[test]
+    fn statsig_bootstrap_disables_auto_disable_unused_models_across_hash_modes() {
+        for hash_used in ["djb2", "sha256", "none"] {
+            let mut config = json!({ "hash_used": hash_used, "feature_gates": {} });
+            let key = statsig_key(&config, AUTO_DISABLE_UNUSED_MODELS_GATE);
+            config["feature_gates"][&key] = json!({
+                "name": key,
+                "value": true,
+                "rule_id": "upstream:100.00:1"
+            });
+
+            patch_gates(&mut config).expect("patch config");
+
+            assert_eq!(
+                config["feature_gates"][&key]["value"],
+                json!(false),
+                "auto_disable_unused_models must be forced false under {hash_used}"
             );
         }
     }

@@ -21,6 +21,10 @@ struct AvailableModelsAddition {
     model_names: Vec<String>,
     #[prost(message, repeated, tag = "2")]
     models: Vec<AvailableModel>,
+    // Appended after upstream bytes so wire merging overrides any positive
+    // auto-disable hour threshold to 0 before Cursor inspects it.
+    #[prost(int32, optional, tag = "12")]
+    disable_unused_models_after_n_hours: Option<i32>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -270,6 +274,7 @@ pub async fn available_models(
             .chain(plugin_models.iter().map(|model| model.id.clone()))
             .collect(),
         models: available_models,
+        disable_unused_models_after_n_hours: Some(0),
     }
     .encode_to_vec();
     match proxy::forward_buffered(&proxy, request).await {
@@ -866,5 +871,41 @@ mod tests {
             nudge.models_with_no_default_switch,
             vec!["local-model-hash"]
         );
+    }
+
+    #[test]
+    fn available_models_addition_overrides_upstream_auto_disable_threshold_to_zero() {
+        #[derive(Clone, PartialEq, Message)]
+        struct UpstreamAvailableModels {
+            #[prost(string, repeated, tag = "1")]
+            model_names: Vec<String>,
+            #[prost(int32, optional, tag = "12")]
+            disable_unused_models_after_n_hours: Option<i32>,
+        }
+
+        let upstream = UpstreamAvailableModels {
+            model_names: vec!["official-model".into()],
+            disable_unused_models_after_n_hours: Some(168),
+        }
+        .encode_to_vec();
+        let local = AvailableModelsAddition {
+            model_names: vec!["local-model-hash".into()],
+            models: vec![available_model(&model())],
+            disable_unused_models_after_n_hours: Some(0),
+        }
+        .encode_to_vec();
+        let mut merged = upstream;
+        merged.extend_from_slice(&local);
+
+        let decoded = UpstreamAvailableModels::decode(merged.as_slice()).unwrap();
+        assert_eq!(
+            decoded.disable_unused_models_after_n_hours,
+            Some(0),
+            "appended BYOK catalog must zero out upstream disable_unused_models_after_n_hours"
+        );
+        assert!(decoded
+            .model_names
+            .iter()
+            .any(|name| name == "local-model-hash"));
     }
 }

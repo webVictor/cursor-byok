@@ -1,23 +1,31 @@
 //! WorkBuddy CN 模型同步：以本机客户端的完整模型表为骨架，
-//! 从模型网关 GET /v1/models 拉取到的模型覆盖/追加，保证始终展示完整列表。
+//! 从模型网关 GET /v2/enterprises/personal/models 拉取到的模型覆盖/追加，保证始终展示完整列表。
 import type { JsonValue, PluginContext } from "cursor-byok:plugin";
 import type { ModelDefinition, ModelSupport } from "cursor-byok:model";
 import { authorizedGatewayHeaders } from "./headers.ts";
-import { accountData } from "./resources.ts";
+import { accountData, isTokenExpired, refreshAccessToken } from "./resources.ts";
 
 const DEFAULT_MAX_OUTPUT_TOKENS = 131_072;
+const NON_CHAT_MODEL_TAGS = new Set([
+  "text-to-image",
+  "image-to-image",
+  "text-to-video",
+  "image-to-video",
+]);
 
 type RawModel = {
   id: string;
   displayName: string;
   images: boolean;
+  maxOutputTokens?: number;
   description?: string;
 };
 
 /**
  * WorkBuddy CN 官方内置模型目录（2026-12-15 / 5.0 版），顺序与客户端模型选择器一致。
  * id 为 /v2/chat/completions 接受的值；images 按官方文档标注的原生多模态能力设置。
- * 网关 /v1/models 返回 404，目录不会自动刷新，官方上下线模型时需同步维护本表。
+ * 该表仅作网关发现失败时的兜底：正常同步走 /v2/enterprises/personal/models，
+ * 官方上下线模型会自动反映，无需手工维护本表。
  */
 const FALLBACK_MODELS: RawModel[] = [
   { id: "hy4", displayName: "Hy4", images: true, description: "最新旗舰模型，Agent 与多模专长" },
@@ -53,7 +61,7 @@ function toDefinition(model: RawModel): ModelDefinition {
     id: model.id,
     displayName: model.displayName,
     ...(model.description ? { description: model.description } : {}),
-    maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
+    maxOutputTokens: model.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
     capabilities: { images: model.images },
   };
 }
@@ -78,39 +86,54 @@ function positiveInteger(value: unknown): number | null {
 }
 
 export function modelsUrl(gatewayBase: string): string {
-  return `${gatewayBase.replace(/\/+$/, "")}/v1/models`;
+  return `${gatewayBase.replace(/\/+$/, "")}/v2/enterprises/personal/models`;
+}
+
+function fallbackModelsUrl(gatewayBase: string): string {
+  return `${gatewayBase.replace(/\/+$/, "")}/console/enterprises/personal/models`;
 }
 
 export function chatUrl(gatewayBase: string): string {
   return `${gatewayBase.replace(/\/+$/, "")}/v2/chat/completions`;
 }
 
+function isNonChatModel(raw: Record<string, unknown>): boolean {
+  if (raw.disabled === true) return true;
+  if (!Array.isArray(raw.tags)) return false;
+  return raw.tags.some((tag) => typeof tag === "string" && NON_CHAT_MODEL_TAGS.has(tag));
+}
+
 /** 把网关响应解析为 ModelDefinition 列表。 */
 export function parseModelsResponse(body: unknown): ModelDefinition[] {
   const root = record(body);
+  const nestedData = record(root?.data);
   const source = Array.isArray(body)
     ? body
-    : Array.isArray(root?.data)
-    ? root.data
     : Array.isArray(root?.models)
     ? root.models
+    : Array.isArray(root?.data)
+    ? root.data
+    : Array.isArray(nestedData?.models)
+    ? nestedData.models
     : null;
   if (!source) throw new Error("WorkBuddy 模型发现响应不包含模型列表");
   const seen = new Set<string>();
   const models: ModelDefinition[] = [];
   for (const item of source) {
     const raw = typeof item === "string" ? { id: item } : record(item);
-    if (!raw) continue;
+    if (!raw || isNonChatModel(raw)) continue;
     const id = text(raw.id ?? raw.model ?? raw.slug ?? raw.name);
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const capabilities = record(raw.capabilities);
-    const images = raw.supports_vision === true || raw.supportsVision === true ||
+    const images = raw.supportsImages === true || raw.supports_images === true ||
+      raw.supports_vision === true || raw.supportsVision === true ||
       capabilities?.images === true;
+    const description = text(raw.descriptionZh ?? raw.description);
     models.push({
       id,
       displayName: text(raw.display_name ?? raw.displayName ?? raw.name ?? raw.title) ?? id,
-      ...(text(raw.description) ? { description: text(raw.description)! } : {}),
+      ...(description ? { description } : {}),
       maxOutputTokens: positiveInteger(
         raw.max_output_tokens ?? raw.maxOutputTokens ?? raw.max_completion_tokens,
       ) ?? DEFAULT_MAX_OUTPUT_TOKENS,
@@ -152,29 +175,58 @@ export function fallbackModels(): ModelDefinition[] {
   return FALLBACK_MODELS.map(toDefinition);
 }
 
+async function fetchRemoteModels(
+  accessToken: string,
+  gatewayBase: string,
+  openId: string | null,
+  context: PluginContext,
+): Promise<{ status: number; models: ModelDefinition[] | null }> {
+  for (const url of [modelsUrl(gatewayBase), fallbackModelsUrl(gatewayBase)]) {
+    const response = await context.network.fetch(url, {
+      method: "GET",
+      headers: authorizedGatewayHeaders(accessToken, gatewayBase, "application/json", openId),
+    });
+    if (response.status === 401 || response.status === 403) {
+      return { status: response.status, models: null };
+    }
+    if (response.status < 200 || response.status >= 300) continue;
+    try {
+      const body = JSON.parse(response.body) as JsonValue;
+      const remote = parseModelsResponse(body);
+      if (remote.length > 0) return { status: response.status, models: remote };
+    } catch {
+      continue;
+    }
+  }
+  return { status: 0, models: null };
+}
+
 export const workbuddyModels: ModelSupport = {
   list: async ({ resource }, context: PluginContext): Promise<ModelDefinition[]> => {
     if (!resource) throw new Error("请先添加 WorkBuddy CN 凭证后再同步模型");
     const data = accountData(resource);
     const baseline = fallbackModels();
+    let accessToken = data.accessToken;
     try {
-      const response = await context.network.fetch(modelsUrl(data.gatewayBase), {
-        method: "GET",
-        headers: authorizedGatewayHeaders(data.accessToken, data.gatewayBase),
-      });
-      if (response.status === 401 || response.status === 403) {
-        // 凭证被拒时仍返回完整静态表，避免模型目录被清空；调用时会有明确的鉴权错误。
-        return baseline;
+      if (data.refreshToken && isTokenExpired(data)) {
+        const refreshed = await refreshAccessToken(data, context.network);
+        if (refreshed) accessToken = refreshed.accessToken;
       }
-      if (response.status < 200 || response.status >= 300) return baseline;
-      let body: unknown;
-      try {
-        body = JSON.parse(response.body) as JsonValue;
-      } catch {
-        return baseline;
+      let result = await fetchRemoteModels(accessToken, data.gatewayBase, data.openId, context);
+      if ((result.status === 401 || result.status === 403) && data.refreshToken) {
+        const refreshed = await refreshAccessToken(data, context.network);
+        if (refreshed) {
+          result = await fetchRemoteModels(
+            refreshed.accessToken,
+            data.gatewayBase,
+            data.openId,
+            context,
+          );
+        }
       }
-      const remote = parseModelsResponse(body);
-      return remote.length > 0 ? mergeModels(remote, baseline) : baseline;
+      return result.models && result.models.length > 0
+        ? mergeModels(result.models, baseline)
+        : baseline;
     } catch {
       // 网络异常同样回落完整静态表。
       return baseline;

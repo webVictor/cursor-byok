@@ -3,7 +3,15 @@ import type { ProviderOutput } from "cursor-byok:provider";
 import type { ResourceSnapshot } from "cursor-byok:resource";
 import { CLIENT_HEADERS, WORKBUDDY_VERSION } from "./config.ts";
 import { authorizedGatewayHeaders, workbuddyGatewayHeaders } from "./headers.ts";
-import { chatUrl, fallbackModels, mergeModels, modelsUrl, parseModelsResponse } from "./models.ts";
+import {
+  chatUrl,
+  fallbackModels,
+  mergeModels,
+  modelsUrl,
+  parseModelsResponse,
+  resolveModelId,
+  workbuddyModels,
+} from "./models.ts";
 import { workbuddyProvider } from "./provider.ts";
 import {
   type AccountData,
@@ -70,6 +78,63 @@ Deno.test("models discovery parses enterprise model envelopes and filters non-ch
   assertEquals(models[1].id, "glm-5.4");
   assertEquals(models[1].maxOutputTokens, 32768);
   assertEquals(models[1].capabilities?.images, true);
+});
+
+Deno.test("same-display-name models get distinct labels and legacy ids resolve to current ones", () => {
+  const models = parseModelsResponse({
+    data: {
+      models: [
+        { id: "hy4flash", name: "Hy4 flash" },
+        { id: "hy4flash-free", name: "Hy4 flash" },
+        { id: "kimi-k3-1", name: "Kimi-K3" },
+      ],
+    },
+  });
+  assertEquals(models.length, 3);
+  assertEquals(models[0].displayName, "Hy4 flash");
+  assertEquals(models[1].displayName, "Hy4 flash（免费车道）");
+  assertEquals(new Set(models.map((m) => m.displayName)).size, 3, "display names must be unique");
+  assertEquals(resolveModelId("hy4"), "hy4std");
+  assertEquals(resolveModelId("hy4-flash"), "hy4flash");
+  assertEquals(resolveModelId("kimi-k3"), "kimi-k3-1");
+  assertEquals(resolveModelId("deepseek-v4.1-flash"), "deepseek-v4.1-flash");
+});
+
+Deno.test("model sync uses remote catalog only when upstream succeeds, fallback otherwise", async () => {
+  const resource = {
+    type: RESOURCE_TYPE,
+    id: "wb-sync",
+    name: "WorkBuddy",
+    privateData: {
+      accessToken: "tok-sync",
+      refreshToken: null,
+      expiresAtMs: Date.now() + 3_600_000,
+      gatewayBase: "https://copilot.tencent.com",
+      openId: "u-sync",
+    },
+  } as unknown as Parameters<typeof workbuddyModels.list>[0]["resource"];
+
+  const remoteBody = JSON.stringify({
+    data: {
+      models: [
+        { id: "hy4std", name: "Hy4" },
+        { id: "kimi-k3-1", name: "Kimi-K3" },
+      ],
+    },
+  });
+  const okContext = mockContext(async () => ({
+    status: 200,
+    headers: {},
+    body: remoteBody,
+  }));
+  const okModels = await workbuddyModels.list({ resource }, okContext);
+  assertEquals(okModels.map((m) => m.id), ["hy4std", "kimi-k3-1"]);
+  assertEquals(new Set(okModels.map((m) => m.displayName)).size, okModels.length);
+
+  const failContext = mockContext(async () => ({ status: 500, headers: {}, body: "{}" }));
+  const fallback = await workbuddyModels.list({ resource }, failContext);
+  assertEquals(fallback.length, fallbackModels().length);
+  assert(fallback.some((m) => m.id === "hy4"), "fallback still keeps legacy ids for offline use");
 });
 
 Deno.test("model endpoints use WorkBuddy personal models path without double slashes", () => {

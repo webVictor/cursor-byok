@@ -13,6 +13,29 @@ const NON_CHAT_MODEL_TAGS = new Set([
   "image-to-video",
 ]);
 
+/**
+ * 接口里存在两条 displayName 完全相同的 Hy4 flash（标准版 + 免费车道）。
+ * 列表里用更明确的名称区分，避免看起来像重复项。
+ */
+const DISPLAY_NAME_OVERRIDES: Record<string, string> = {
+  "hy4flash-free": "Hy4 flash（免费车道）",
+};
+
+/**
+ * 静态表里的旧 ID 与接口新 ID 指向同一模型。历史配置（含已保存的凭证/模型选择）
+ * 仍使用旧 ID，调用时映射到接口新 ID；列表只展示接口模型，避免同模型出现两次。
+ */
+const LEGACY_MODEL_IDS: Record<string, string> = {
+  "hy4": "hy4std",
+  "hy4-flash": "hy4flash",
+  "kimi-k3": "kimi-k3-1",
+};
+
+/** 把历史配置中的旧模型 ID 映射为网关当前接受的 ID。 */
+export function resolveModelId(id: string): string {
+  return LEGACY_MODEL_IDS[id] ?? id;
+}
+
 type RawModel = {
   id: string;
   displayName: string;
@@ -132,7 +155,8 @@ export function parseModelsResponse(body: unknown): ModelDefinition[] {
     const description = text(raw.descriptionZh ?? raw.description);
     models.push({
       id,
-      displayName: text(raw.display_name ?? raw.displayName ?? raw.name ?? raw.title) ?? id,
+      displayName: DISPLAY_NAME_OVERRIDES[id] ??
+        text(raw.display_name ?? raw.displayName ?? raw.name ?? raw.title) ?? id,
       ...(description ? { description } : {}),
       maxOutputTokens: positiveInteger(
         raw.max_output_tokens ?? raw.maxOutputTokens ?? raw.max_completion_tokens,
@@ -224,8 +248,10 @@ export const workbuddyModels: ModelSupport = {
           );
         }
       }
+      // 接口返回的目录已覆盖官方全部模型；同步成功时直接采用，避免与静态兜底表
+      // 里的旧 ID（hy4 / hy4-flash / kimi-k3）产生同显示名的重复项。
       return result.models && result.models.length > 0
-        ? mergeModels(result.models, baseline)
+        ? result.models
         : baseline;
     } catch {
       // 网络异常同样回落完整静态表。

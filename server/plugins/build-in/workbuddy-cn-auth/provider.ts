@@ -8,7 +8,7 @@ import type {
 } from "cursor-byok:provider";
 import { HttpError, streamOpenAiChat } from "cursor-byok:protocol/openai-chat";
 import { workbuddyGatewayHeaders } from "./headers.ts";
-import { chatUrl, workbuddyModels } from "./models.ts";
+import { chatUrl, resolveModelId, workbuddyModels } from "./models.ts";
 import {
   type AccountData,
   accountData,
@@ -82,7 +82,7 @@ async function streamOnce(
   await streamOpenAiChat(
     {
       url: chatUrl(data.gatewayBase),
-      model: input.model.id,
+      model: resolveModelId(input.model.id),
       request: input.request,
       headers: invocationHeaders(data),
       maxTokensField: "max_tokens",
